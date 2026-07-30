@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.eggs/
+build/
+dist/
+.ipynb_checkpoints/
+.DS_Store
+tests/gallery/
+.cache/
+
+# AI-assistant scratch/working docs — never commit these
+OPEN_*.md
+STATE_*.md
+HANDOFF.md
+HANDOFF_*.md
+*_design.md
+*_handoff.md
+NOTES_*.md

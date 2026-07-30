@@ -1,0 +1,184 @@
+"""Particle-native rendering via direct per-ray weighted reconstruction.
+
+Design doc §1a/§1b/§5.7 -- READ THOSE BEFORE TOUCHING THIS FILE. An earlier
+version of this backend used meshoid.radiation.radtransfer as a naive
+per-particle kernel-spread (scatter) emitter: each particle smeared itself
+onto the image by its own smoothing length, independent of where the camera
+was actually sampling. That is exactly the "quick and dirty splatting"
+already available in pfh_python and in meshoid itself, and reproducing it
+defeated the point of this project (see §1a). This version instead evaluates
+the SAME partition-of-unity weighted reconstruction used by the raymarch
+backend's gridding (reconstruct.py, §1b) directly along each camera ray, at
+native pixel/step resolution, rather than pre-gridding onto one shared
+fixed-resolution cube (raymarch.py). That is what gives this backend its
+actual reason to exist: no dynamic-range trap tied to a single global grid
+resolution, because every ray sample gets its own adaptively-sized h(x) at
+the exact point being viewed, instead of being capped by a shared cube's
+res^3.
+
+Cost note (design doc §1b "Performance status"): the dominant cost is the
+scipy.cKDTree neighbor search, which scales with the TOTAL number of ray
+samples (pixels * pixels * n_steps) -- typically much larger than a shared
+grid's res^3, since raymarch reuses one grid across the whole image while
+this backend samples at full pixel resolution in all three axes. Default
+pixel/step counts here are kept modest to stay practical without further
+tree-query optimization (tracked, not yet done -- see design doc); raise
+them deliberately and expect a corresponding cost increase.
+"""
+from __future__ import annotations
+
+import time
+from typing import Optional
+
+import numpy as np
+from numba import njit
+from meshoid import Meshoid
+
+from .reconstruct import weighted_reconstruct
+from .transfer import TransferFunction, LUT_N
+from .snapshot_io import ParticleField
+
+
+@njit(fastmath=True, cache=True)
+def _composite_samples(log_samples, pixels, n_steps, step_ds, lut, lut_vmin, lut_invstep,
+                       shading, light_dir, ambient, fog_invlen, bg_r, bg_g, bg_b):
+    """Front-to-back composite of a precomputed (pixels, pixels, n_steps)
+    array of already-reconstructed log-field values -- no trilinear
+    interpolation needed (unlike raymarch._march's cube sampling) since each
+    entry is the exact reconstruction at that ray-sample's coordinates.
+
+    Deliberately NOT parallel=True/prange: that combination hit a numba
+    parfor type-inference bug here (index variables computed via
+    conditional int assignment inside a prange loop with an early `continue`
+    got unified to float64 in the lowering pass -- reproducible, survived an
+    if/else rewrite of the ternaries that originally seemed like the likely
+    cause). The reconstruction step (reconstruct.py) dominates total cost by
+    at least an order of magnitude, so serial compositing here is not the
+    bottleneck; not worth further fighting the parfor lowering for now.
+    Shading uses finite differences between adjacent samples in the array
+    (cheap; the samples are already on a regular grid in ray-space)."""
+    image = np.zeros((pixels, pixels, 4), dtype=np.float32)
+
+    for i in range(pixels):
+        for j in range(pixels):
+            T = 1.0
+            Cr = 0.0
+            Cg = 0.0
+            Cb = 0.0
+            for k in range(n_steps):
+                s = log_samples[i, j, k]
+                idx = int((s - lut_vmin) * lut_invstep + 0.5)
+                if idx < 0:
+                    idx = 0
+                if idx >= LUT_N:
+                    idx = LUT_N - 1
+                sigma = lut[idx, 3]
+                if sigma <= 1e-8:
+                    continue
+                r = lut[idx, 0]
+                g = lut[idx, 1]
+                b = lut[idx, 2]
+
+                if shading:
+                    im1 = i
+                    if i > 0:
+                        im1 = i - 1
+                    ip1 = i
+                    if i < pixels - 1:
+                        ip1 = i + 1
+                    jm1 = j
+                    if j > 0:
+                        jm1 = j - 1
+                    jp1 = j
+                    if j < pixels - 1:
+                        jp1 = j + 1
+                    km1 = k
+                    if k > 0:
+                        km1 = k - 1
+                    kp1 = k
+                    if k < n_steps - 1:
+                        kp1 = k + 1
+                    nx = -(log_samples[ip1, j, k] - log_samples[im1, j, k])
+                    ny = -(log_samples[i, jp1, k] - log_samples[i, jm1, k])
+                    nz = -(log_samples[i, j, kp1] - log_samples[i, j, km1])
+                    nmag = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-12
+                    ndotl = (nx * light_dir[0] + ny * light_dir[1] + nz * light_dir[2]) / nmag
+                    if ndotl < 0.0:
+                        ndotl = 0.0
+                    shade = ambient + (1.0 - ambient) * ndotl
+                else:
+                    shade = 1.0
+
+                if fog_invlen > 0.0:
+                    dist = (k + 0.5) * step_ds
+                    fog = np.exp(-dist * fog_invlen)
+                else:
+                    fog = 1.0
+
+                a = 1.0 - np.exp(-sigma)  # sigma already "opacity per sample step" -- see render_splat
+                w = T * a * shade * fog
+                Cr += w * r
+                Cg += w * g
+                Cb += w * b
+                T *= (1.0 - a)
+                if T < 1e-4:
+                    break
+
+            image[i, j, 0] = Cr + T * bg_r
+            image[i, j, 1] = Cg + T * bg_g
+            image[i, j, 2] = Cb + T * bg_b
+            image[i, j, 3] = 1.0 - T
+    return image
+
+
+def render_splat(pf: ParticleField, field: str, tf: TransferFunction, size: float,
+                 pixels: int = 512, n_steps: int = 256, des_ngb: int = 32,
+                 shading: bool = True, light_dir=(0.3, -0.5, 1.0), ambient: float = 0.35,
+                 fog: float = 0.35, background=(0.0, 0.0, 0.0),
+                 meshoid_instance: Optional[Meshoid] = None, verbose: bool = True) -> np.ndarray:
+    """Render `field` from `pf` (already camera-frame, camera looking along
+    +z) via direct per-ray weighted reconstruction. Returns a
+    (pixels, pixels, 4) float32 RGBA image.
+
+    `tf`'s LUT sigma (design doc: "opacity per grid cell" for raymarch) is
+    reinterpreted here as "opacity per ray-sample step" -- since each ray
+    step here corresponds to size/n_steps of physical length, same as
+    raymarch's cell size when res==n_steps, the same TF presets give a
+    comparable look across both backends at matched resolution.
+    """
+    boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
+    M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
+    if M.boxsize is None:
+        M.boxsize = -1.0
+
+    f = M.density if field == "Density" else pf[field]
+
+    half = size / 2.0
+    pixel_size = size / pixels
+    step_ds = size / n_steps
+    xs = -half + (np.arange(pixels) + 0.5) * pixel_size
+    zs = -half + (np.arange(n_steps) + 0.5) * step_ds
+
+    X, Y, Z = np.meshgrid(xs, xs, zs, indexing="ij")
+    target_points = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=-1)
+
+    if verbose:
+        print(f"splat: reconstructing {target_points.shape[0]:,} ray samples "
+              f"({pixels}x{pixels}x{n_steps})...")
+    t0 = time.time()
+    vals = weighted_reconstruct(M, f, target_points, des_ngb=des_ngb)
+    if verbose:
+        print(f"  reconstruction took {time.time()-t0:.1f}s")
+
+    log_samples = np.log10(np.clip(vals, 1e-300, None)).astype(np.float32).reshape(pixels, pixels, n_steps)
+
+    vmin, inv_step = tf.index_scale()
+    fog_invlen = (1.0 / (fog * size)) if fog > 0 else 0.0
+    ld = np.asarray(light_dir, dtype=np.float64)
+    ld /= np.linalg.norm(ld)
+
+    image = _composite_samples(log_samples, pixels, n_steps, step_ds,
+                               tf.lut.astype(np.float32), float(vmin), float(inv_step),
+                               shading, (float(ld[0]), float(ld[1]), float(ld[2])), float(ambient),
+                               float(fog_invlen), float(background[0]), float(background[1]), float(background[2]))
+    return image

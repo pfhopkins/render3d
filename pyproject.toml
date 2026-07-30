@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "render3d"
+version = "0.1.0"
+description = "Static 'looks-3D' volumetric renders of SPH/particle simulation snapshots"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "numba",
+    "h5py",
+    "matplotlib",
+    "meshoid>=1.50",
+    "cmocean",
+]
+
+[project.optional-dependencies]
+mitsuba = ["mitsuba"]
+mesh = ["scikit-image"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["render3d"]

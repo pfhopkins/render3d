@@ -1,0 +1,183 @@
+"""Particle -> regular grid field, built on meshoid, with disk caching.
+
+Design doc §1a/§1b (PERMANENT, read those sections before touching this
+file): the default method here is the partition-of-unity WEIGHTED
+RECONSTRUCTION in reconstruct.py (method='wrecon'), not scatter/deposit and
+not a bare nearest-cell reconstruction. Two implementation passes got this
+wrong before landing here:
+  1. First pass defaulted to Meshoid.DepositToGrid (a conservative mass
+     *deposit*, still fundamentally a scatter method) -- produced visible
+     blobbiness at the high-dynamic-range scales this project exists to
+     render well, the exact "quick and dirty splatting" limitation already
+     in pfh_python and meshoid's own DepositToGrid.
+  2. Second pass switched to Meshoid.InterpToGrid/Reconstruct (method='mls'
+     here), which is a real improvement (uses gradient information) but
+     evaluates from only the SINGLE nearest mesh-generating point per query
+     point, with no blending across the boundary where two cells' linear
+     extrapolations meet -- produced visible faceted/Voronoi-cell artifacts,
+     confirmed directly on the forgedinfire render.
+The fix (method='wrecon', reconstruct.weighted_reconstruct_to_grid) blends
+every nearby cell's gradient-extrapolated value at each query point, weighted
+by a kernel-based partition-of-unity function evaluated at an ADAPTIVE h(x)
+local to the query point -- see reconstruct.py's module docstring for the
+exact formula. method='mls' and method='deposit' both remain available as
+explicit opt-ins (mls: cheaper preview-quality reconstruction; deposit: exact
+mass conservation), never the silent default.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import pickle
+import time
+from typing import Optional
+
+import numpy as np
+from meshoid import Meshoid
+
+from .snapshot_io import ParticleField
+from .reconstruct import weighted_reconstruct_to_grid
+
+DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/render3d")
+DEFAULT_CACHE_BUDGET_BYTES = 10 * 1024**3  # 10 GB LRU cap
+
+
+def _cache_key(pf: ParticleField, field: str, res: int, size: float, center, method: str,
+               source_tag: str) -> str:
+    h = hashlib.sha256()
+    h.update(source_tag.encode())
+    h.update(field.encode())
+    h.update(str(res).encode())
+    h.update(repr(float(size)).encode())
+    h.update(np.asarray(center, dtype=float).tobytes())
+    h.update(method.encode())
+    h.update(pf.meta.get("rotation", np.eye(3)).tobytes())
+    return h.hexdigest()[:24]
+
+
+def clear_cache(cache_dir: Optional[str] = None):
+    cache_dir = cache_dir or DEFAULT_CACHE_DIR
+    if not os.path.isdir(cache_dir):
+        return
+    for fn in os.listdir(cache_dir):
+        if fn.endswith(".r3dcube"):
+            os.remove(os.path.join(cache_dir, fn))
+
+
+def _enforce_cache_budget(cache_dir: str, budget_bytes: int):
+    files = [os.path.join(cache_dir, f) for f in os.listdir(cache_dir) if f.endswith(".r3dcube")]
+    if not files:
+        return
+    files.sort(key=os.path.getatime)
+    total = sum(os.path.getsize(f) for f in files)
+    i = 0
+    while total > budget_bytes and i < len(files):
+        total -= os.path.getsize(files[i])
+        os.remove(files[i])
+        i += 1
+
+
+def _fix_boxsize(M: Meshoid):
+    if M.boxsize is None:
+        # meshoid>=1.49 regression: Meshoid.__init__ leaves self.boxsize as None
+        # for non-periodic data instead of the -1.0 sentinel the numba grid
+        # kernels expect (see meshoid/Meshoid.py: the "self.boxsize = -1.0"
+        # line under `if self.boxsize is None:` is commented out). Patch it
+        # here rather than depend on an upstream fix landing.
+        M.boxsize = -1.0
+
+
+def grid_field(pf: ParticleField, field: str, res: int = 384, size: Optional[float] = None,
+               center=(0.0, 0.0, 0.0), method: str = "wrecon", des_ngb: int = 32,
+               slope_limiter: bool = True, smooth_floor: bool = True, log_space: Optional[bool] = None,
+               cache: bool = True, cache_dir: Optional[str] = None, source_tag: str = "",
+               verbose: bool = True, meshoid_instance: Optional[Meshoid] = None) -> np.ndarray:
+    """Evaluate `field` (already recentered/rotated in `pf`) on a res^3 cube of
+    side `size`, centered at `center` (in pf's rotated frame).
+
+    method='wrecon' (default): partition-of-unity weighted reconstruction --
+      design doc §1b, reconstruct.weighted_reconstruct_to_grid. The
+      ground-truth density-field definition for this project. `log_space`
+      (default: auto -- True iff the field is strictly positive) reconstructs
+      log10(f) and exponentiates back, required for positive-definiteness at
+      high dynamic range (confirmed: linear reconstruction put 7.4% of cells
+      negative on this snapshot's Density field). For field='Density' this
+      reconstructs Meshoid's own gather-density estimate (self-consistent
+      with the kernel radii/gradients it derives internally via TreeUpdate,
+      des_ngb neighbors), not a mass deposit.
+    method='mls': bare nearest-cell reconstruction (Meshoid.InterpToGrid /
+      Reconstruct, Barth-Jespersen slope limiter). Cheaper than 'wrecon' but
+      visibly faceted at cell boundaries (no blending across them) -- useful
+      for a fast preview, not the default for a final render.
+    method='deposit': conservative mass-weighted scatter (Meshoid.DepositToGrid).
+      Opt-in only -- see module docstring. Uses the snapshot's own smoothing
+      lengths (pf.hsml) with a floor at half the cell size so scatter doesn't
+      leave gaps between grid points (a scatter-specific mitigation; not
+      needed for the reconstruction-based methods, where every grid point is
+      inside *some* particle's cell by construction).
+    """
+    if size is None:
+        size = 2.0 * np.percentile(np.max(np.abs(pf.pos - np.asarray(center)), axis=1), 90)
+
+    cache_dir = cache_dir or DEFAULT_CACHE_DIR
+    key = None
+    if cache:
+        key = _cache_key(pf, field, res, size, center, method, source_tag)
+        os.makedirs(cache_dir, exist_ok=True)
+        path = os.path.join(cache_dir, key + ".r3dcube")
+        if os.path.exists(path):
+            if verbose:
+                print(f"gridding: cache hit ({field}, res={res}, size={size:.4g}, method={method})")
+            with open(path, "rb") as fh:
+                return pickle.load(fh)
+
+    t0 = time.time()
+    boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
+
+    if method == "deposit":
+        hsml = pf.hsml.copy()
+        if smooth_floor:
+            cell = size / res
+            hsml = np.maximum(hsml, 0.5 * cell)
+        M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, kernel_radius=hsml, boxsize=boxsize)
+        _fix_boxsize(M)
+        if field == "Density":
+            cube = M.DepositToGrid(pf.mass, size=size, center=np.asarray(center), res=res)
+        else:
+            f = pf[field]
+            num = M.DepositToGrid(f * pf.mass, size=size, center=np.asarray(center), res=res)
+            den = M.DepositToGrid(pf.mass, size=size, center=np.asarray(center), res=res)
+            cube = np.divide(num, den, out=np.zeros_like(num), where=den > 0)
+    elif method in ("mls", "wrecon"):
+        M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
+        _fix_boxsize(M)
+        f = M.density if field == "Density" else pf[field]
+        use_log = log_space if log_space is not None else bool(np.all(f > 0))
+
+        if method == "wrecon":
+            cube = weighted_reconstruct_to_grid(M, f, size=size, center=np.asarray(center), res=res,
+                                                des_ngb=des_ngb, log_space=use_log)
+        else:
+            # Reconstructing a strictly-positive, high-dynamic-range field in
+            # LINEAR space is numerically catastrophic: a small fractional
+            # gradient error becomes an enormous absolute overshoot wherever
+            # the field is large. Log-space keeps the gradient well-conditioned
+            # and the result positive-definite by construction.
+            f_recon = np.log10(f) if use_log else f
+            cube = M.InterpToGrid(f_recon, size=size, center=np.asarray(center), res=res,
+                                  order=1, slope_limiter=slope_limiter)
+            if use_log:
+                cube = 10.0 ** cube
+    else:
+        raise ValueError(f"Unknown gridding method '{method}'; choose 'wrecon' (default), 'mls', or 'deposit'")
+
+    if verbose:
+        print(f"gridding: {field} res={res} size={size:.4g} method={method} took {time.time()-t0:.1f}s")
+
+    if cache and key is not None:
+        path = os.path.join(cache_dir, key + ".r3dcube")
+        with open(path, "wb") as fh:
+            pickle.dump(cube, fh, protocol=4)
+        _enforce_cache_budget(cache_dir, DEFAULT_CACHE_BUDGET_BYTES)
+
+    return cube
