@@ -145,6 +145,38 @@ def cloud(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Opti
     return TransferFunction(lut=lut.astype(np.float32), vmin=vmin, vmax=vmax)
 
 
+def glow(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Optional[np.ndarray] = None,
+        cmap: str = "heat_redyellow", alpha_scale: float = 0.08, gamma: float = 1.0,
+        low_pct=50.0, high_pct=99.9, weights: Optional[np.ndarray] = None) -> TransferFunction:
+    """Design doc §7's 'glow' preset: near-transparent, low/near-linear
+    opacity (sigma -> 0) so the volume reads as ADDITIVE emission with
+    minimal self-occlusion -- deliberately the "current-splat look" (the
+    naive-scatter aesthetic §1a replaced as the ground-truth DEFAULT) offered
+    here as a cheap, fast, low-depth-cue STYLE option, not a regression: the
+    underlying field is still the same 'wrecon' reconstruction (§1b), only
+    this TF's opacity curve is flatter/lower than `cloud()`'s. Structurally
+    identical to `cloud()` (see its docstring for sigma/vmin/vmax/weights
+    semantics) with `gamma=1` (linear, not `cloud`'s default steep gamma=3
+    contrast) and a low default `alpha_scale` so rays rarely fully saturate
+    (T->0), letting background structure show through foreground gas --
+    intentionally less of a "3D depth" read than `cloud`. Used as the faint
+    backdrop behind `style='lines'` (api.py) so traced field lines read as
+    the subject, not the gas.
+
+    `cmap='heat_redyellow'` [changed 2026-07-31 from 'inferno']: 'glow's low
+    occlusion means MANY optically-thin layers blend additively along each
+    ray, effectively averaging color over depth rather than showing a
+    near-surface value. `inferno` spans purple through yellow, so that
+    average pulled toward a muddy olive/gray (complementary-ish hues
+    canceling). A single-hue ramp (black -> red -> yellow -> white, Hopkins'
+    vendored `heat_redyellow`, cmaps.py) only varies brightness along the
+    ramp, not hue, so additive blending stays a coherent warm color instead
+    of graying out -- also matches the FORGED-in-FIRE zoompic reference
+    figures' actual palette more closely than inferno did."""
+    return cloud(vmin=vmin, vmax=vmax, cube=cube, cmap=cmap, alpha_scale=alpha_scale, gamma=gamma,
+                low_pct=low_pct, high_pct=high_pct, weights=weights)
+
+
 def shells(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Optional[np.ndarray] = None,
            cmap: str = "inferno", n_layers: int = 5, width: float = 0.02,
            alpha_scale: float = 0.02, low_pct=50.0, high_pct=99.9,
@@ -219,7 +251,7 @@ def two_field(opacity_cube: np.ndarray, color_cube: np.ndarray,
                             color_lut=color_lut.astype(np.float32), color_vmin=color_vmin, color_vmax=color_vmax)
 
 
-PRESETS = {"cloud": cloud, "shells": shells, "phase": two_field}
+PRESETS = {"cloud": cloud, "shells": shells, "phase": two_field, "glow": glow}
 
 
 def build(style: str, **kwargs) -> TransferFunction:

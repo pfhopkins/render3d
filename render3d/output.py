@@ -56,34 +56,85 @@ def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto
                scalebar: Optional[dict] = None, panel_label: Optional[str] = None,
                background: str = "black", dpi: int = 200):
     """Save a float RGBA render array to `fname` (PNG/JPG/PDF), with an
-    optional zoompic-style scale bar and panel label drawn on top."""
+    optional zoompic-style scale bar and panel label drawn on top.
+
+    Text rendering is scoped to `text.usetex=False` regardless of the
+    caller's global matplotlib rcParams [found 2026-07-31]: this machine's
+    matplotlibrc sets `text.usetex=True`/`font.family=serif` (Phil's
+    preferred style for hand-authored publication figures), but running
+    arbitrary dynamic strings (field names, orientation labels, etc.)
+    through a real LaTeX compiler is fragile -- an unescaped '|' in a
+    panel_label like 'MagneticField.mag shells' silently garbled into
+    em-dashes ('|B| shells' -> '--B-- shells') instead of erroring, which is
+    worse than the fragility itself. `mathtext.fontset='cm'` keeps a
+    LaTeX-like serif/italic look for math text without needing a LaTeX
+    install, so the rendered style still reads close to the zoompic
+    reference figures this annotation is modeled on."""
     rgb8 = stretch_to_uint8(image, mode=mode, scale=scale)
     h, w = rgb8.shape[:2]
 
-    fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi)
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_facecolor(background)
-    ax.imshow(rgb8[..., :3], origin="lower", extent=(0, w, 0, h))
-    ax.set_xlim(0, w)
-    ax.set_ylim(0, h)
-    ax.axis("off")
+    with matplotlib.rc_context({"text.usetex": False, "font.family": "sans-serif",
+                                "mathtext.fontset": "cm"}):
+        fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi)
+        ax = fig.add_axes([0, 0, 1, 1])
+        ax.set_facecolor(background)
+        ax.imshow(rgb8[..., :3], origin="lower", extent=(0, w, 0, h))
+        ax.set_xlim(0, w)
+        ax.set_ylim(0, h)
+        ax.axis("off")
 
-    if scalebar:
-        _draw_scalebar(ax, w, h, **scalebar)
-    if panel_label:
-        ax.text(0.03, 0.95, panel_label, transform=ax.transAxes, color="white",
-                fontsize=14, fontweight="bold", va="top", ha="left")
+        if scalebar:
+            _draw_scalebar(ax, w, h, **scalebar)
+        if panel_label:
+            ax.text(0.03, 0.95, panel_label, transform=ax.transAxes, color="white",
+                    fontsize=14, fontweight="bold", va="top", ha="left")
 
-    fig.savefig(fname, dpi=dpi, facecolor=background, transparent=False,
-                bbox_inches=None, pad_inches=0)
-    plt.close(fig)
+        fig.savefig(fname, dpi=dpi, facecolor=background, transparent=False,
+                    bbox_inches=None, pad_inches=0)
+        plt.close(fig)
 
 
 def _draw_scalebar(ax, w, h, length_px, label, color="white", y_frac=0.06, x_frac=0.05):
+    """Zoompic-style: a solid filled bar (not a thin ruled line -- matched
+    against the actual reference figures, `zoompics_tiled.jpg`), no
+    end-cap ticks, label directly above the bar's left edge."""
     x0 = x_frac * w
     y0 = y_frac * h
-    ax.plot([x0, x0 + length_px], [y0, y0], color=color, linewidth=3, solid_capstyle="butt")
-    ax.text(x0, y0 + 0.015 * h, label, color=color, fontsize=13, va="bottom", ha="left")
+    bar_h = 0.008 * h
+    ax.add_patch(plt.Rectangle((x0, y0), length_px, bar_h, color=color, linewidth=0))
+    ax.text(x0, y0 + bar_h + 0.008 * h, label, color=color, fontsize=13, va="bottom", ha="left")
+
+
+def build_panel_label(field: Optional[str] = None, style: Optional[str] = None,
+                      color_field: Optional[str] = None, orientation=None,
+                      fov: Optional[float] = None, unit: str = "", backend: Optional[str] = None) -> str:
+    """Assemble a terse, coherent panel label from render parameters --
+    zoompic-caption style ('Circumgalactic Medium', not a debug dump of
+    every kwarg). Used as the default `panel_label` by api.py's
+    render_snapshot when the caller doesn't supply one, so out-of-the-box
+    renders (design doc D8's "zero-argument call looks decent" bar) get a
+    sensible label instead of none -- and so ad hoc test/experiment scripts
+    don't each invent their own inconsistent one-off label format (mixing in
+    debug params like pixel counts or n_lines, using literal '|B|' pipes
+    that read oddly, etc. -- all things found across this session's own
+    scratch renders before this helper existed)."""
+    parts = []
+    if field:
+        parts.append(f"{field} x {color_field}" if color_field else field)
+    if style:
+        parts.append(style)
+    label = ", ".join(parts) if parts else ""
+
+    detail = []
+    if orientation is not None:
+        detail.append(orientation if isinstance(orientation, str) else "custom view")
+    if fov is not None:
+        detail.append(f"fov={fov:g}" + (f" {unit}" if unit else ""))
+    if backend and backend != "raymarch":
+        detail.append(backend)
+    if detail:
+        label += " (" + ", ".join(detail) + ")"
+    return label
 
 
 def auto_scalebar(size: float, pixels: int, unit: str = "") -> dict:

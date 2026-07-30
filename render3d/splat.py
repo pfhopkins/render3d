@@ -41,11 +41,18 @@ from .snapshot_io import ParticleField
 
 @njit(fastmath=True, cache=True)
 def _composite_samples(log_samples, pixels, n_steps, step_ds, lut, lut_vmin, lut_invstep,
-                       shading, light_dir, ambient, fog_invlen, bg_r, bg_g, bg_b):
+                       shading, light_dir, ambient, fog_invlen, bg_r, bg_g, bg_b,
+                       color_log_samples=None, color_lut=None, color_vmin=0.0, color_invstep=1.0):
     """Front-to-back composite of a precomputed (pixels, pixels, n_steps)
     array of already-reconstructed log-field values -- no trilinear
     interpolation needed (unlike raymarch._march's cube sampling) since each
     entry is the exact reconstruction at that ray-sample's coordinates.
+
+    `color_log_samples`/`color_lut`: two-field mode (transfer.two_field(),
+    style='phase'), mirroring raymarch._march's color_log_cube/color_lut
+    pattern -- opacity/shading still come from `log_samples`+`lut`, but
+    (r,g,b) come from `color_log_samples` indexed through `color_lut` when
+    given. Must be given together iff the caller's TF is two-field.
 
     Deliberately NOT parallel=True/prange: that combination hit a numba
     parfor type-inference bug here (index variables computed via
@@ -75,9 +82,20 @@ def _composite_samples(log_samples, pixels, n_steps, step_ds, lut, lut_vmin, lut
                 sigma = lut[idx, 3]
                 if sigma <= 1e-8:
                     continue
-                r = lut[idx, 0]
-                g = lut[idx, 1]
-                b = lut[idx, 2]
+                if color_log_samples is not None:
+                    sc = color_log_samples[i, j, k]
+                    cidx = int((sc - color_vmin) * color_invstep + 0.5)
+                    if cidx < 0:
+                        cidx = 0
+                    if cidx >= LUT_N:
+                        cidx = LUT_N - 1
+                    r = color_lut[cidx, 0]
+                    g = color_lut[cidx, 1]
+                    b = color_lut[cidx, 2]
+                else:
+                    r = lut[idx, 0]
+                    g = lut[idx, 1]
+                    b = lut[idx, 2]
 
                 if shading:
                     im1 = i
@@ -135,6 +153,7 @@ def render_splat(pf: ParticleField, field: str, tf: TransferFunction, size: floa
                  pixels: int = 512, n_steps: int = 256, des_ngb: int = 32,
                  shading: bool = True, light_dir=(0.3, -0.5, 1.0), ambient: float = 0.35,
                  fog: float = 0.35, background=(0.0, 0.0, 0.0),
+                 color_field: Optional[str] = None,
                  meshoid_instance: Optional[Meshoid] = None, verbose: bool = True) -> np.ndarray:
     """Render `field` from `pf` (already camera-frame, camera looking along
     +z) via direct per-ray weighted reconstruction. Returns a
@@ -145,6 +164,12 @@ def render_splat(pf: ParticleField, field: str, tf: TransferFunction, size: floa
     step here corresponds to size/n_steps of physical length, same as
     raymarch's cell size when res==n_steps, the same TF presets give a
     comparable look across both backends at matched resolution.
+
+    `color_field`: two-field mode (tf.is_two_field(), style='phase') --
+    reconstructs a SECOND field at the same ray-sample points and composites
+    color from it via tf.color_lut, opacity/structure still from `field`.
+    Must be given iff tf.is_two_field(); mirrors raymarch.render_volume's
+    `color_cube` parameter for the shared-cube backend.
     """
     boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
     M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
@@ -172,6 +197,24 @@ def render_splat(pf: ParticleField, field: str, tf: TransferFunction, size: floa
 
     log_samples = np.log10(np.clip(vals, 1e-300, None)).astype(np.float32).reshape(pixels, pixels, n_steps)
 
+    color_log_samples = None
+    color_lut = None
+    color_vmin = 0.0
+    color_invstep = 1.0
+    if tf.is_two_field():
+        if color_field is None:
+            raise ValueError("tf.is_two_field() is True but no color_field was given to render_splat")
+        cf = M.density if color_field == "Density" else pf[color_field]
+        if verbose:
+            print(f"splat: reconstructing color field '{color_field}' at the same {target_points.shape[0]:,} samples...")
+        t0 = time.time()
+        color_vals = weighted_reconstruct(M, cf, target_points, des_ngb=des_ngb)
+        if verbose:
+            print(f"  color reconstruction took {time.time()-t0:.1f}s")
+        color_log_samples = np.log10(np.clip(color_vals, 1e-300, None)).astype(np.float32).reshape(pixels, pixels, n_steps)
+        color_lut = tf.color_lut.astype(np.float32)
+        color_vmin, color_invstep = tf.color_index_scale()
+
     vmin, inv_step = tf.index_scale()
     fog_invlen = (1.0 / (fog * size)) if fog > 0 else 0.0
     ld = np.asarray(light_dir, dtype=np.float64)
@@ -180,5 +223,6 @@ def render_splat(pf: ParticleField, field: str, tf: TransferFunction, size: floa
     image = _composite_samples(log_samples, pixels, n_steps, step_ds,
                                tf.lut.astype(np.float32), float(vmin), float(inv_step),
                                shading, (float(ld[0]), float(ld[1]), float(ld[2])), float(ambient),
-                               float(fog_invlen), float(background[0]), float(background[1]), float(background[2]))
+                               float(fog_invlen), float(background[0]), float(background[1]), float(background[2]),
+                               color_log_samples, color_lut, float(color_vmin), float(color_invstep))
     return image

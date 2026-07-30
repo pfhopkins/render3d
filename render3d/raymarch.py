@@ -21,11 +21,36 @@ from .transfer import TransferFunction, LUT_N
 
 @njit(cache=True, fastmath=True, inline="always")
 def _trilinear(cube, fx, fy, fz, res):
+    # Clamp into the valid interpolation domain [0, res-2] (clamp-to-edge)
+    # rather than returning a sentinel 0.0 for slightly-out-of-bounds queries.
+    # A caller passing e.g. log10(density) expects "no data here" to mean
+    # "extend the nearest valid boundary value outward," NOT "the field is
+    # exactly log10(x)=0 here" -- 0.0 is a perfectly ordinary, often
+    # catastrophically WRONG value in log-space (found via a real bug: the
+    # raymarch's last z-step legitimately overshoots the cube's edge by up
+    # to half a step from how n_steps is computed, and every ray hitting
+    # that sentinel got a false full-brightness white contribution at ITS
+    # LAST step -- invisible under 'cloud' style's higher opacity since nearer
+    # structure already had T~0 by then, but dominant under 'glow' style's
+    # near-transparency, producing a uniform white/gray wash across the
+    # entire image). Same bug class fieldlines.py's _unit_dir independently
+    # guards against for RK4 substeps; fixing it here at the source covers
+    # every _trilinear call site (raymarch main/shading/AO/color samples).
+    if fx < 0.0:
+        fx = 0.0
+    elif fx > res - 1.0001:
+        fx = res - 1.0001
+    if fy < 0.0:
+        fy = 0.0
+    elif fy > res - 1.0001:
+        fy = res - 1.0001
+    if fz < 0.0:
+        fz = 0.0
+    elif fz > res - 1.0001:
+        fz = res - 1.0001
     ix0 = int(np.floor(fx))
     iy0 = int(np.floor(fy))
     iz0 = int(np.floor(fz))
-    if ix0 < 0 or iy0 < 0 or iz0 < 0 or ix0 >= res - 1 or iy0 >= res - 1 or iz0 >= res - 1:
-        return 0.0
     tx = fx - ix0
     ty = fy - iy0
     tz = fz - iz0
@@ -49,7 +74,8 @@ def _trilinear(cube, fx, fy, fz, res):
 @njit(parallel=True, fastmath=True, cache=True)
 def _march(log_cube, ao_cube, res, size, pixels, step_ds, step_frac, lut, lut_vmin, lut_invstep,
            shading, light_dir, ambient, ao_k, fog_invlen, bg_r, bg_g, bg_b,
-           color_log_cube=None, color_lut=None, color_vmin=0.0, color_invstep=1.0):
+           color_log_cube=None, color_lut=None, color_vmin=0.0, color_invstep=1.0,
+           emission_r=None, emission_g=None, emission_b=None, emission_sigma=None):
     image = np.zeros((pixels, pixels, 4), dtype=np.float32)
     half = size / 2.0
     cell = size / res
@@ -77,9 +103,16 @@ def _march(log_cube, ao_cube, res, size, pixels, step_ds, step_frac, lut, lut_vm
                     idx = 0
                 if idx >= LUT_N:
                     idx = LUT_N - 1
-                sigma = lut[idx, 3]
+                sigma_vol = lut[idx, 3]
+
+                sigma_em = 0.0
+                if emission_sigma is not None:
+                    sigma_em = _trilinear(emission_sigma, gx, gy, gz, res)
+
+                sigma = sigma_vol + sigma_em
                 if sigma <= 1e-8:
                     continue
+
                 if color_log_cube is not None:
                     sc = _trilinear(color_log_cube, gx, gy, gz, res)
                     cidx = int((sc - color_vmin) * color_invstep + 0.5)
@@ -94,6 +127,21 @@ def _march(log_cube, ao_cube, res, size, pixels, step_ds, step_frac, lut, lut_vm
                     r = lut[idx, 0]
                     g = lut[idx, 1]
                     b = lut[idx, 2]
+
+                if sigma_em > 0.0:
+                    # Two independently-opacity-weighted materials (the TF'd
+                    # volume and self-emissive lines/sprites) sharing one
+                    # step: total extinction is additive, and the emitted
+                    # color at this step is the sigma-weighted blend of each
+                    # material's own color -- the standard multi-component
+                    # volume-rendering combination rule (design doc §4.1
+                    # "occlusion mutually correct" compositing requirement).
+                    er = _trilinear(emission_r, gx, gy, gz, res)
+                    eg = _trilinear(emission_g, gx, gy, gz, res)
+                    eb = _trilinear(emission_b, gx, gy, gz, res)
+                    r = (sigma_vol * r + sigma_em * er) / sigma
+                    g = (sigma_vol * g + sigma_em * eg) / sigma
+                    b = (sigma_vol * b + sigma_em * eb) / sigma
 
                 if shading:
                     sxp = _trilinear(log_cube, gx + eps / cell, gy, gz, res)
@@ -152,6 +200,8 @@ def render_volume(cube: np.ndarray, tf: TransferFunction, size: float, pixels: i
                    ambient: float = 0.35, ao: float = 0.5, fog: float = 0.35,
                    background=(0.0, 0.0, 0.0), step_frac: float = 1.0,
                    color_cube: Optional[np.ndarray] = None,
+                   emission_cube: Optional[np.ndarray] = None,
+                   emission_sigma_cube: Optional[np.ndarray] = None,
                    verbose: bool = True) -> np.ndarray:
     """Ray-march `cube` (res^3, covering a box of side `size` centered at the
     origin, camera looking along +z) through transfer function `tf`. Returns
@@ -162,6 +212,14 @@ def render_volume(cube: np.ndarray, tf: TransferFunction, size: float, pixels: i
     alongside `cube` (e.g. Density); opacity/structure still comes from
     `cube`+`tf`, but color comes from `color_cube`+`tf.color_lut`. Must be
     given iff tf.is_two_field(); ignored otherwise.
+
+    `emission_cube`/`emission_sigma_cube`: self-emissive material (field
+    lines, sprites -- fieldlines.py/sprites.py) sharing this cube's
+    res/size, composited in the SAME march as the TF'd volume so occlusion
+    is mutually correct (design doc §4.1): extinction is additive
+    (sigma_vol + sigma_emission), color is the sigma-weighted blend of the
+    two at each step. `emission_cube` is (res,res,res,3); `emission_sigma_cube`
+    is (res,res,res). Give both together or neither.
     """
     res = cube.shape[0]
     ss_pixels = pixels * supersample
@@ -196,12 +254,22 @@ def render_volume(cube: np.ndarray, tf: TransferFunction, size: float, pixels: i
         color_lut = tf.color_lut.astype(np.float32)
         color_vmin, color_invstep = tf.color_index_scale()
 
+    if (emission_cube is None) != (emission_sigma_cube is None):
+        raise ValueError("emission_cube and emission_sigma_cube must be given together")
+    emission_r = emission_g = emission_b = emission_sigma = None
+    if emission_cube is not None:
+        emission_r = np.ascontiguousarray(emission_cube[..., 0], dtype=np.float32)
+        emission_g = np.ascontiguousarray(emission_cube[..., 1], dtype=np.float32)
+        emission_b = np.ascontiguousarray(emission_cube[..., 2], dtype=np.float32)
+        emission_sigma = emission_sigma_cube.astype(np.float32)
+
     image = _march(log_cube, ao_cube, res, float(size), ss_pixels, step_ds, float(step_frac),
                     tf.lut.astype(np.float32), float(vmin), float(inv_step),
                     shading, (float(ld[0]), float(ld[1]), float(ld[2])), float(ambient),
                     float(ao) * 5.0, float(fog_invlen),
                     float(background[0]), float(background[1]), float(background[2]),
-                    color_log_cube, color_lut, float(color_vmin), float(color_invstep))
+                    color_log_cube, color_lut, float(color_vmin), float(color_invstep),
+                    emission_r, emission_g, emission_b, emission_sigma)
 
     if supersample > 1:
         image = _box_downsample(image, supersample)
