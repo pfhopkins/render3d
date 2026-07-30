@@ -6,6 +6,7 @@ annotation laid on top of the array (never baked into the render itself).
 """
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import numpy as np
@@ -54,9 +55,19 @@ def stretch_to_uint8(image: np.ndarray, mode: str = "arcsinh", scale="auto",
 
 def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto",
                scalebar: Optional[dict] = None, panel_label: Optional[str] = None,
-               background: str = "black", dpi: int = 200):
+               background: str = "black", dpi: int = 200, also_save_plain: bool = True,
+               plain_suffix: str = "_plain"):
     """Save a float RGBA render array to `fname` (PNG/JPG/PDF), with an
     optional zoompic-style scale bar and panel label drawn on top.
+
+    `also_save_plain=True` (default): whenever `scalebar`/`panel_label` add
+    any overlay, ALSO save a bare version (same stretch/exposure, no text/bar)
+    at `fname` with `plain_suffix` inserted before the extension (e.g.
+    'foo.png' -> 'foo_plain.png') -- essentially free (reuses the already-
+    stretched array, no second matplotlib figure) [Phil, 2026-07-31]: PNGs
+    have no vector layer a user can strip labels from later the way a PDF's
+    would, so there needs to always be a labels-free option available, not
+    just the annotated one.
 
     Text rendering is scoped to `text.usetex=False` regardless of the
     caller's global matplotlib rcParams [found 2026-07-31]: this machine's
@@ -69,12 +80,23 @@ def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto
     worse than the fragility itself. `mathtext.fontset='cm'` keeps a
     LaTeX-like serif/italic look for math text without needing a LaTeX
     install, so the rendered style still reads close to the zoompic
-    reference figures this annotation is modeled on."""
+    reference figures this annotation is modeled on. `savefig.bbox` is ALSO
+    globally 'tight' on this machine, which silently grows the saved canvas
+    to fit any text overflowing the image bounds (the "huge black space to
+    the right" bug, Phil 2026-07-31, reported directly from opening a
+    rendered PNG) -- forced back to 'standard' here so the saved image is
+    always exactly (w,h) pixels; label font sizes below are chosen to
+    actually fit within that width for a typical label, not just avoid the
+    canvas-growing symptom."""
     rgb8 = stretch_to_uint8(image, mode=mode, scale=scale)
     h, w = rgb8.shape[:2]
 
+    if also_save_plain and (scalebar or panel_label):
+        plain_fname = _insert_suffix(fname, plain_suffix)
+        plt.imsave(plain_fname, rgb8[..., :3])
+
     with matplotlib.rc_context({"text.usetex": False, "font.family": "sans-serif",
-                                "mathtext.fontset": "cm"}):
+                                "mathtext.fontset": "cm", "savefig.bbox": "standard"}):
         fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi)
         ax = fig.add_axes([0, 0, 1, 1])
         ax.set_facecolor(background)
@@ -87,11 +109,20 @@ def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto
             _draw_scalebar(ax, w, h, **scalebar)
         if panel_label:
             ax.text(0.03, 0.95, panel_label, transform=ax.transAxes, color="white",
-                    fontsize=14, fontweight="bold", va="top", ha="left")
+                    fontsize=10, fontweight="bold", va="top", ha="left", clip_on=True)
 
+        # bbox_inches=None (not 'tight') -- explicitly defers to the rcParam
+        # override above rather than matplotlib's own bbox_inches=None default
+        # semantics, which is also "defer to rcParams['savefig.bbox']" but
+        # worth being explicit about given that rcParam is what caused the bug.
         fig.savefig(fname, dpi=dpi, facecolor=background, transparent=False,
                     bbox_inches=None, pad_inches=0)
         plt.close(fig)
+
+
+def _insert_suffix(fname: str, suffix: str) -> str:
+    stem, ext = os.path.splitext(fname)
+    return f"{stem}{suffix}{ext}"
 
 
 def _draw_scalebar(ax, w, h, length_px, label, color="white", y_frac=0.06, x_frac=0.05):
@@ -102,7 +133,7 @@ def _draw_scalebar(ax, w, h, length_px, label, color="white", y_frac=0.06, x_fra
     y0 = y_frac * h
     bar_h = 0.008 * h
     ax.add_patch(plt.Rectangle((x0, y0), length_px, bar_h, color=color, linewidth=0))
-    ax.text(x0, y0 + bar_h + 0.008 * h, label, color=color, fontsize=13, va="bottom", ha="left")
+    ax.text(x0, y0 + bar_h + 0.008 * h, label, color=color, fontsize=11, va="bottom", ha="left", clip_on=True)
 
 
 def build_panel_label(field: Optional[str] = None, style: Optional[str] = None,

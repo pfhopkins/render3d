@@ -208,7 +208,14 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
         pixels = 2048
 
     backdrop_field = tf_kwargs.pop("backdrop_field", "Density")
-    backdrop_alpha_scale = tf_kwargs.pop("backdrop_alpha_scale", None)
+    # Dimmer than glow()'s own general-purpose default (0.08): here the
+    # backdrop's whole job is to stay a faint contextual glow BEHIND the
+    # traced lines, not compete with them for attention -- found by direct
+    # visual comparison (Phil, 2026-07-31: lines "blur into the background
+    # colors" at glow's own default). Only applies to style='lines' (the
+    # style='shells+lines' branch builds its backdrop via transfer.shells,
+    # which doesn't take this parameter).
+    backdrop_alpha_scale = tf_kwargs.pop("backdrop_alpha_scale", 0.045)
     sprite_ptype = tf_kwargs.pop("sprite_ptype", None)
     line_kwargs = {k[len("line_"):]: tf_kwargs.pop(k) for k in list(tf_kwargs) if k.startswith("line_")}
 

@@ -276,7 +276,7 @@ def _voxelize_polyline(cube_sigma, cube_rgb, res, size, pts, n, colors_rgb, radi
                     cube_rgb[i, j, k, 2] += w * colors_rgb[p, 2]
 
 
-def voxelize_lines(lines, res: int, size: float, color_values=None, cmap: str = "viridis",
+def voxelize_lines(lines, res: int, size: float, color_values=None, cmap: str = "cool",
                    color_low_pct=1.0, color_high_pct=99.0, radius_cells: int = 1,
                    emissive: float = 0.7) -> Tuple[np.ndarray, np.ndarray]:
     """Deposit every polyline in `lines` (as returned by integrate_streamlines)
@@ -319,7 +319,7 @@ def render_fieldlines(pf: ParticleField, field: str, size: float, res: int = 192
                       seed_array: Optional[np.ndarray] = None, seed_radius: Optional[float] = None,
                       seed_r_in: Optional[float] = None, seed_r_out: Optional[float] = None,
                       step_frac: float = 0.5,
-                      max_length_frac: float = 3.0, radius_cells: int = 1, cmap: str = "viridis",
+                      max_length_frac: float = 3.0, radius_cells: int = 1, cmap: str = "cool",
                       emissive: float = 0.7, des_ngb: int = 32,
                       meshoid_instance: Optional[Meshoid] = None, verbose: bool = True
                       ) -> Tuple[np.ndarray, np.ndarray]:
@@ -336,7 +336,15 @@ def render_fieldlines(pf: ParticleField, field: str, size: float, res: int = 192
     filaments, confirmed on forgedinfire at res=128-256 -- these values are
     what actually produced distinguishable streamlines with visible
     occlusion/color variation in testing. Still an early default, not a
-    tuned-against-real-images Phase 4 value; revisit then."""
+    tuned-against-real-images Phase 4 value; revisit then.
+
+    `cmap='cool'` [changed 2026-07-31 from 'viridis']: api.py's `style='lines'`
+    pairs this with a warm `glow()` Density backdrop (`heat_redyellow`,
+    black->red->yellow->white) -- viridis's own high end is also yellow-green,
+    so lines and backdrop competed for the same hue and lines "blurred into
+    the background" (Phil, 2026-07-31). `cool` (cyan->magenta) has no warm
+    end at all, so it stays visually separated from any warm backdrop
+    regardless of |field| value."""
     from .gridding import _fix_boxsize
     boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
     M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
