@@ -305,7 +305,9 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                    color_cube: Optional[np.ndarray] = None, pixels: int = 512, spp: int = 128,
                    sigma_scale: float = 1.0, albedo_scale: float = 1.0, phase_g: float = 0.0,
                    max_depth: int = 16,
-                   ambient_radiance: float = 1.0, ambient_color=(1.0, 1.0, 1.0),
+                   ambient_radiance: float = 0.0, ambient_color=(1.0, 1.0, 1.0),
+                   directional_irradiance: Optional[float] = None, directional_dir=(0.3, -0.5, 1.0),
+                   directional_color=(1.0, 1.0, 1.0),
                    envmap_path: Optional[str] = None, envmap_scale: float = 1.0,
                    central_source_radiance: Optional[float] = None, central_source_pos=(0.0, 0.0, 0.0),
                    central_source_radius: Optional[float] = None, central_source_color=(1.0, 0.9, 0.7),
@@ -452,8 +454,28 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
         # precedence over `ambient_radiance` -- use one or the other.
         scene_dict["ambient"] = {"type": "envmap", "filename": envmap_path, "scale": envmap_scale}
     elif ambient_radiance > 0:
+        # `constant` is an INFINITE emitter -- every camera ray that doesn't
+        # hit the medium/a light escapes to this same flat color, so it
+        # directly PAINTS THE BACKGROUND at `ambient_radiance`, not just
+        # illuminating the medium. Found the hard way (Phil, 2026-07-31):
+        # with the default (formerly 1.0) this made empty space read as
+        # bright/white -- visually indistinguishable from "very dense,
+        # saturated to white" under a colormap that also tops out white, and
+        # nothing like the reference images' convention (dark background,
+        # only illuminated structure visible). Default is now 0.0 (off);
+        # `directional_irradiance` below is the recommended way to light the
+        # medium WITHOUT flat-painting empty space, since a directional
+        # light only becomes visible where it actually scatters off real
+        # material -- true vacuum stays dark regardless of `sigma_t=0` there.
         scene_dict["ambient"] = {"type": "constant",
                                  "radiance": {"type": "rgb", "value": [ambient_radiance * c for c in ambient_color]}}
+
+    if directional_irradiance:
+        d = np.asarray(directional_dir, dtype=float)
+        d = d / np.linalg.norm(d)
+        scene_dict["sun"] = {"type": "directional", "direction": d.tolist(),
+                             "irradiance": {"type": "rgb",
+                                            "value": [directional_irradiance * c for c in directional_color]}}
 
     if central_source_radiance:
         r = central_source_radius if central_source_radius is not None else 0.02 * size

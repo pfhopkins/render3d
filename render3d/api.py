@@ -77,8 +77,16 @@ def _pop_mitsuba_lighting_kwargs(tf_kwargs):
     kw["albedo_scale"] = tf_kwargs.pop("albedo_scale", 1.0)
     kw["phase_g"] = tf_kwargs.pop("phase_g", 0.0)
     kw["max_depth"] = tf_kwargs.pop("max_depth", 16)
-    kw["ambient_radiance"] = tf_kwargs.pop("ambient_radiance", 1.0)
+    # ambient_radiance default is 0.0, not a visible fill light -- 'constant'
+    # is an INFINITE emitter that paints the whole background at this value,
+    # not just illuminating structure (found from a real background/exposure
+    # bug, Phil 2026-07-31). Use directional_irradiance for illumination that
+    # doesn't flat-paint empty space, or a low ambient_radiance deliberately.
+    kw["ambient_radiance"] = tf_kwargs.pop("ambient_radiance", 0.0)
     kw["ambient_color"] = tf_kwargs.pop("ambient_color", (1.0, 1.0, 1.0))
+    kw["directional_irradiance"] = tf_kwargs.pop("directional_irradiance", None)
+    kw["directional_dir"] = tf_kwargs.pop("directional_dir", (0.3, -0.5, 1.0))
+    kw["directional_color"] = tf_kwargs.pop("directional_color", (1.0, 1.0, 1.0))
     kw["envmap_path"] = tf_kwargs.pop("envmap_path", None)
     kw["envmap_scale"] = tf_kwargs.pop("envmap_scale", 1.0)
     kw["mitsuba_variant"] = tf_kwargs.pop("mitsuba_variant", "llvm_ad_rgb")
