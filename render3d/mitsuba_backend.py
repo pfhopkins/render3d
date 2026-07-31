@@ -63,6 +63,7 @@ the design doc's py3.12-venv-plus-subprocess fallback (D4) was NOT needed.
 """
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import numpy as np
@@ -179,6 +180,78 @@ def _add_sphere_lights(mi, scene_dict, prefix, pos, weight, radius, color, scale
         }
 
 
+def _add_fieldline_sphere_chains(mi, scene_dict, lines, colors, radius, emissive_scale, stride=2):
+    """Field lines as a CHAIN of small emissive spheres along each polyline
+    (every `stride`-th point, to bound the light count) -- a proven-working
+    substitute for the design doc's original "linearcurve with emissive
+    BSDF" plan. Verified directly: mitsuba's `linearcurve`/`bsplinecurve`
+    shapes raise `Shape::pdf_position(): not implemented!` when given an
+    `area` emitter (curves can't be importance-sampled as light sources in
+    this mitsuba build) -- not a guess, an actual RuntimeError reproduced
+    and confirmed. This reuses the same sphere-emitter mechanism already
+    proven for star/particle lights instead of fighting that limitation."""
+    all_pos, all_color = [], []
+    for line, color in zip(lines, colors):
+        pts = line[::stride]
+        if len(pts) < 1:
+            continue
+        all_pos.append(pts)
+        all_color.append(np.tile(color, (len(pts), 1)))
+    if not all_pos:
+        return
+    pos = np.concatenate(all_pos, axis=0)
+    color = np.concatenate(all_color, axis=0)
+    for i in range(len(pos)):
+        scene_dict[f"fieldline_sphere{i}"] = {
+            "type": "sphere", "center": pos[i].tolist(), "radius": radius,
+            "emitter": {"type": "area", "radiance": {"type": "rgb",
+                        "value": [emissive_scale * c for c in color[i]]}},
+        }
+
+
+def _add_fieldline_curves(mi, scene_dict, lines, colors, radius, curve_dir, bsdf=None):
+    """Field lines as PASSIVE (non-self-emitting) `linearcurve` geometry --
+    real thin tube geometry, lit by whatever other light sources are in the
+    scene (no self-glow; see `_add_fieldline_sphere_chains` for that look).
+    One curve-control-point file per line (mitsuba's linearcurve plugin is
+    file-based only -- no direct array/tensor scene-dict parameter, per the
+    plugin reference). `bsdf` defaults to a diffuse material tinted by each
+    line's color; pass e.g. `{'type': 'conductor'}` for a metallic look."""
+    import os
+    os.makedirs(curve_dir, exist_ok=True)
+    for i, (line, color) in enumerate(zip(lines, colors)):
+        if line.shape[0] < 2:
+            continue
+        path = os.path.join(curve_dir, f"fieldline_{i}.txt")
+        with open(path, "w") as f:
+            for p in line:
+                f.write(f"{p[0]} {p[1]} {p[2]} {radius}\n")
+        line_bsdf = bsdf or {"type": "diffuse", "reflectance": {"type": "rgb", "value": [float(c) for c in color]}}
+        scene_dict[f"fieldline_curve{i}"] = {"type": "linearcurve", "filename": path, "bsdf": line_bsdf}
+
+
+def _add_shell_mesh(scene_dict, cube, size, obj_path, color=(1.0, 1.0, 1.0), emissive=None,
+                    bsdf=None, level=None, level_pct=90.0, log_space=None):
+    """Design doc §5.5/§5.9: a REAL marching-cubes isosurface mesh (unlike
+    curves, mesh shapes DO support `area` emitters properly in this mitsuba
+    build -- verified directly, no `pdf_position` limitation here). `emissive`
+    given -> self-glowing surface (a real alternative to the raymarch `shells`
+    style's translucent-layer look); omitted -> a lit, non-emitting surface
+    with real specular/diffuse response via `bsdf` (e.g. `{'type':'conductor'}`
+    for a metallic isosurface) -- something raymarch's layer-based shells
+    can't do at all."""
+    from .shells import marching_cubes_mesh, write_obj
+    verts, faces = marching_cubes_mesh(cube, size, level=level, level_pct=level_pct, log_space=log_space)
+    write_obj(obj_path, verts, faces)
+    shape = {"type": "obj", "filename": obj_path}
+    if emissive:
+        shape["emitter"] = {"type": "area", "radiance": {"type": "rgb", "value": [emissive * c for c in color]}}
+    else:
+        shape["bsdf"] = bsdf or {"type": "diffuse", "reflectance": {"type": "rgb", "value": [float(c) for c in color]}}
+    scene_dict["shell_mesh"] = shape
+    return verts.shape[0], faces.shape[0]
+
+
 def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                    color_cube: Optional[np.ndarray] = None, pixels: int = 512, spp: int = 128,
                    sigma_scale: float = 1.0, albedo_scale: float = 1.0, phase_g: float = 0.0,
@@ -192,6 +265,14 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                    particle_pos: Optional[np.ndarray] = None, particle_weight: Optional[np.ndarray] = None,
                    particle_n: int = 200, particle_radius: Optional[float] = None,
                    particle_color=(1.0, 0.8, 0.5), particle_scale: float = 2.0,
+                   field_lines: Optional[list] = None, field_line_colors: Optional[np.ndarray] = None,
+                   field_line_mode: str = "emissive_spheres", field_line_radius: Optional[float] = None,
+                   field_line_emissive: float = 3.0, field_line_stride: int = 2,
+                   field_line_bsdf: Optional[dict] = None, field_line_curve_dir: Optional[str] = None,
+                   mesh_shell_cube: Optional[np.ndarray] = None, mesh_shell_color=(1.0, 1.0, 1.0),
+                   mesh_shell_emissive: Optional[float] = None, mesh_shell_bsdf: Optional[dict] = None,
+                   mesh_shell_level: Optional[float] = None, mesh_shell_level_pct: float = 90.0,
+                   mesh_shell_log_space: Optional[bool] = None, mesh_shell_obj_path: Optional[str] = None,
                    rng: Optional[np.random.Generator] = None,
                    variant: str = "llvm_ad_rgb", verbose: bool = True
                    ) -> np.ndarray:
@@ -211,6 +292,37 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
     subsamples to `particle_n` lights itself (weighted by `particle_weight`,
     without replacement) since embedding hundreds of thousands of point
     lights is impractically slow; pass a `rng` for reproducible subsampling.
+
+    `field_lines`/`field_line_colors`: streamlines from
+    `fieldlines.integrate_lines()` (a list of (n_i,3) polylines) + one RGB
+    per line (`fieldlines.line_colors_from_values()`), design doc §5.9's
+    "field-lines-as-emissive-curves" -- with a caveat found via direct
+    testing, not assumed: mitsuba's `linearcurve` shape can't act as an
+    `area` emitter in this build (`Shape::pdf_position(): not implemented!`).
+    `field_line_mode='emissive_spheres'` (default) works around this with a
+    chain of small emissive spheres along each line (glowing look, proven
+    mechanism, costs like `particle_pos` -- more lines/`field_line_stride`
+    density = slower). `field_line_mode='curve'` uses REAL curve geometry
+    instead (thinner, smoother) but is NOT self-emitting -- it's lit by
+    whatever other light sources are in the scene, tinted by each line's
+    color via `field_line_bsdf` (default a diffuse material); needs
+    `field_line_curve_dir` (a directory for the per-line control-point files
+    mitsuba's curve plugin requires -- file-based only, no in-memory array
+    option) or defaults to `~/.cache/render3d/curves/`.
+
+    `mesh_shell_cube`: a separate gridded scalar cube (e.g. |B|) to extract a
+    REAL marching-cubes isosurface mesh from (shells.py, requires the
+    optional scikit-image `[mesh]` extra), design doc §5.5/§5.9's "true
+    surfaces with specular response" mitsuba deliverable -- unlike field-line
+    curves, mesh shapes DO support `area` emitters properly (verified
+    directly), so `mesh_shell_emissive` gives a genuinely self-glowing
+    isosurface; omit it for a lit, non-emitting surface via `mesh_shell_bsdf`
+    (e.g. a metallic `{'type': 'conductor'}` isosurface -- something
+    raymarch's translucent-layer `shells` style can't do at all).
+    `mesh_shell_level`/`mesh_shell_level_pct`/`mesh_shell_log_space`: see
+    shells.marching_cubes_mesh. `mesh_shell_obj_path` defaults to
+    `~/.cache/render3d/meshes/shell.obj` (mitsuba's `obj` shape plugin is
+    file-based, same pattern as the curve plugins).
     """
     mi = _ensure_mitsuba(variant)
     res = cube.shape[0]
@@ -297,6 +409,30 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                            particle_color, particle_scale)
         if verbose:
             print(f"mitsuba: added {n_pick} particle-swarm lights (of {n_total} candidates)")
+
+    if field_lines:
+        r = field_line_radius if field_line_radius is not None else 0.004 * size
+        colors = field_line_colors if field_line_colors is not None else \
+            np.tile([1.0, 1.0, 1.0], (len(field_lines), 1))
+        if field_line_mode == "emissive_spheres":
+            _add_fieldline_sphere_chains(mi, scene_dict, field_lines, colors, r, field_line_emissive,
+                                         stride=field_line_stride)
+        elif field_line_mode == "curve":
+            curve_dir = field_line_curve_dir or os.path.expanduser("~/.cache/render3d/curves")
+            _add_fieldline_curves(mi, scene_dict, field_lines, colors, r, curve_dir, bsdf=field_line_bsdf)
+        else:
+            raise ValueError(f"field_line_mode='{field_line_mode}' unknown; use 'emissive_spheres' or 'curve'")
+        if verbose:
+            print(f"mitsuba: added {len(field_lines)} field lines (mode={field_line_mode})")
+
+    if mesh_shell_cube is not None:
+        obj_path = mesh_shell_obj_path or os.path.expanduser("~/.cache/render3d/meshes/shell.obj")
+        n_verts, n_faces = _add_shell_mesh(scene_dict, mesh_shell_cube, size, obj_path,
+                                           color=mesh_shell_color, emissive=mesh_shell_emissive,
+                                           bsdf=mesh_shell_bsdf, level=mesh_shell_level,
+                                           level_pct=mesh_shell_level_pct, log_space=mesh_shell_log_space)
+        if verbose:
+            print(f"mitsuba: added marching-cubes shell mesh ({n_verts} verts, {n_faces} faces)")
 
     if verbose:
         print(f"mitsuba: rendering {pixels}x{pixels} at spp={spp} (variant={variant})...")

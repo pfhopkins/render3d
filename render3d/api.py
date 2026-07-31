@@ -66,6 +66,83 @@ def _build_tf(style, cube, color_cube, cmap, color_cmap, vmin, vmax, color_vmin,
     return transfer.build(style, **kw)
 
 
+def _pop_mitsuba_lighting_kwargs(tf_kwargs):
+    """Shared by render_snapshot's mitsuba branch and _render_lines so both
+    recognize the SAME lighting/texture kwarg names (design doc §5.9's
+    composable light sources -- see mitsuba_backend.py's module docstring)
+    rather than each inventing/duplicating its own subset."""
+    kw = {}
+    kw["spp"] = tf_kwargs.pop("spp", 128)
+    kw["sigma_scale"] = tf_kwargs.pop("sigma_scale", 1.0)
+    kw["albedo_scale"] = tf_kwargs.pop("albedo_scale", 1.0)
+    kw["phase_g"] = tf_kwargs.pop("phase_g", 0.0)
+    kw["max_depth"] = tf_kwargs.pop("max_depth", 16)
+    kw["ambient_radiance"] = tf_kwargs.pop("ambient_radiance", 1.0)
+    kw["ambient_color"] = tf_kwargs.pop("ambient_color", (1.0, 1.0, 1.0))
+    kw["envmap_path"] = tf_kwargs.pop("envmap_path", None)
+    kw["envmap_scale"] = tf_kwargs.pop("envmap_scale", 1.0)
+    kw["mitsuba_variant"] = tf_kwargs.pop("mitsuba_variant", "llvm_ad_rgb")
+    # central bright source: physically motivated for an accreting-BH snapshot.
+    kw["central_source_radiance"] = tf_kwargs.pop("central_source_radiance", None)
+    kw["central_source_pos"] = tf_kwargs.pop("central_source_pos", (0.0, 0.0, 0.0))
+    kw["central_source_radius"] = tf_kwargs.pop("central_source_radius", None)
+    kw["central_source_color"] = tf_kwargs.pop("central_source_color", (1.0, 0.9, 0.7))
+    # star/BH ptype sprites -- a whole ptype, no subsampling.
+    kw["sprite_ptype"] = tf_kwargs.pop("sprite_ptype", None)
+    kw["star_scale"] = tf_kwargs.pop("star_scale", 5.0)
+    kw["star_color"] = tf_kwargs.pop("star_color", (1.0, 0.95, 0.8))
+    kw["star_radius"] = tf_kwargs.pop("star_radius", None)
+    # gas-particle-swarm fake-emission lights: weighted subsample, weight from
+    # a named field -- 'Masses' (default) or e.g. 'PhotonEnergy' (RHD snapshots).
+    kw["particle_light_n"] = tf_kwargs.pop("particle_light_n", 0)
+    kw["particle_weight_field"] = tf_kwargs.pop("particle_weight_field", "Masses")
+    kw["particle_radius"] = tf_kwargs.pop("particle_radius", None)
+    kw["particle_color"] = tf_kwargs.pop("particle_color", (1.0, 0.8, 0.5))
+    kw["particle_scale"] = tf_kwargs.pop("particle_scale", 2.0)
+    # marching-cubes shell mesh (design doc §5.5/§5.9); mesh_shell_field
+    # (which fields is gridded) is popped separately by the caller since
+    # resolving it needs a grid_field() call, not just a passthrough value.
+    kw["mesh_shell_color"] = tf_kwargs.pop("mesh_shell_color", (1.0, 1.0, 1.0))
+    kw["mesh_shell_emissive"] = tf_kwargs.pop("mesh_shell_emissive", None)
+    kw["mesh_shell_bsdf"] = tf_kwargs.pop("mesh_shell_bsdf", None)
+    kw["mesh_shell_level"] = tf_kwargs.pop("mesh_shell_level", None)
+    kw["mesh_shell_level_pct"] = tf_kwargs.pop("mesh_shell_level_pct", 90.0)
+    kw["mesh_shell_log_space"] = tf_kwargs.pop("mesh_shell_log_space", None)
+    kw["mesh_shell_obj_path"] = tf_kwargs.pop("mesh_shell_obj_path", None)
+    return kw
+
+
+def _load_mitsuba_star_and_particle_lights(source, snum, ptype, center, orientation, view_dir, up, fov,
+                                           pf, sprite_ptype, particle_light_n, particle_weight_field, verbose):
+    """Shared by render_snapshot's mitsuba branch and _render_lines: resolve
+    `sprite_ptype=`/`particle_light_n=` into actual (pos, weight) arrays for
+    mitsuba_backend.render_mitsuba's star_pos/particle_pos params."""
+    star_pos = star_lum = None
+    if sprite_ptype is not None:
+        spf = load_particles(source, snum=snum, ptype=sprite_ptype, fields=[], center=center,
+                             orientation=orientation, view_dir=view_dir, up=up,
+                             rcut=(3 * fov if fov else None), verbose=verbose)
+        star_pos, star_lum = spf.pos, spf.mass
+
+    particle_pos = particle_weight = None
+    if particle_light_n > 0:
+        from .mitsuba_backend import sum_rhd_bands
+        if particle_weight_field == "Masses":
+            pw = pf.mass
+        elif particle_weight_field in pf:
+            pw = pf[particle_weight_field]
+        else:
+            # Not already loaded -- a small extra snapshot read for this one
+            # field, same ptype, only when the caller asks for a non-default
+            # weight (e.g. 'PhotonEnergy' on an RHD snapshot).
+            wpf = load_particles(source, snum=snum, ptype=ptype, fields=[particle_weight_field],
+                                 center=center, orientation=orientation, view_dir=view_dir, up=up,
+                                 rcut=(3 * fov if fov else None), verbose=False)
+            pw = wpf[particle_weight_field]
+        particle_pos, particle_weight = pf.pos, sum_rhd_bands(pw)
+    return star_pos, star_lum, particle_pos, particle_weight
+
+
 def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, style="cloud",
                      center="auto", orientation="edgeon", view_dir=None, up=None,
                      fov=None, pixels=None, res=384, supersample=2, n_steps=256,
@@ -130,40 +207,16 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
         if pixels is None:
             pixels = 512
 
-        spp = tf_kwargs.pop("spp", 128)
-        sigma_scale = tf_kwargs.pop("sigma_scale", 1.0)
-        albedo_scale = tf_kwargs.pop("albedo_scale", 1.0)
-        phase_g = tf_kwargs.pop("phase_g", 0.0)
-        max_depth = tf_kwargs.pop("max_depth", 16)
-        ambient_radiance = tf_kwargs.pop("ambient_radiance", 1.0)
-        ambient_color = tf_kwargs.pop("ambient_color", (1.0, 1.0, 1.0))
-        envmap_path = tf_kwargs.pop("envmap_path", None)
-        envmap_scale = tf_kwargs.pop("envmap_scale", 1.0)
-        mitsuba_variant = tf_kwargs.pop("mitsuba_variant", "llvm_ad_rgb")
-
-        # central bright source (design doc §5.9 mixing options, Phil 2026-07-31):
-        # physically motivated for an accreting-BH snapshot specifically.
-        central_source_radiance = tf_kwargs.pop("central_source_radiance", None)
-        central_source_pos = tf_kwargs.pop("central_source_pos", (0.0, 0.0, 0.0))
-        central_source_radius = tf_kwargs.pop("central_source_radius", None)
-        central_source_color = tf_kwargs.pop("central_source_color", (1.0, 0.9, 0.7))
-
-        # star/BH ptype sprites (design doc §5.9's original "stars as small
-        # emissive spheres") -- a whole ptype, no subsampling.
-        sprite_ptype = tf_kwargs.pop("sprite_ptype", None)
-        star_scale = tf_kwargs.pop("star_scale", 5.0)
-        star_color = tf_kwargs.pop("star_color", (1.0, 0.95, 0.8))
-        star_radius = tf_kwargs.pop("star_radius", None)
-
-        # gas-particle-swarm fake-emission lights (option 1, Phil 2026-07-31):
-        # weighted subsample of `field`'s own particles, weight from a named
-        # field -- 'Masses' (default) or e.g. 'PhotonEnergy' (summed across
-        # bands) on snapshots with an on-the-fly RHD solve.
-        particle_light_n = tf_kwargs.pop("particle_light_n", 0)
-        particle_weight_field = tf_kwargs.pop("particle_weight_field", "Masses")
-        particle_radius = tf_kwargs.pop("particle_radius", None)
-        particle_color = tf_kwargs.pop("particle_color", (1.0, 0.8, 0.5))
-        particle_scale = tf_kwargs.pop("particle_scale", 2.0)
+        mkw = _pop_mitsuba_lighting_kwargs(tf_kwargs)
+        sprite_ptype = mkw.pop("sprite_ptype")
+        particle_light_n = mkw.pop("particle_light_n")
+        particle_weight_field = mkw.pop("particle_weight_field")
+        mitsuba_variant = mkw.pop("mitsuba_variant")
+        # marching-cubes shell mesh (design doc §5.5/§5.9): None (default,
+        # off), True (mesh the primary `field`'s own cube -- no extra grid),
+        # or a different field name (gridded separately, one extra read/grid
+        # only if it wasn't already loaded for `field`/`color_field`).
+        mesh_shell_field = tf_kwargs.pop("mesh_shell_field", None)
 
         cube = grid_field(pf, field, res=res, size=fov, center=(0, 0, 0), des_ngb=des_ngb, verbose=verbose)
         color_cube = None
@@ -175,43 +228,25 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
                        low_pct, high_pct, color_low_pct, color_high_pct,
                        weights=None, color_weights=None, extra=tf_kwargs)
 
-        star_pos = star_lum = None
-        if sprite_ptype is not None:
-            spf = load_particles(source, snum=snum, ptype=sprite_ptype, fields=[], center=center,
-                                 orientation=orientation, view_dir=view_dir, up=up,
-                                 rcut=(3 * fov if fov else None), verbose=verbose)
-            star_pos, star_lum = spf.pos, spf.mass
+        star_pos, star_lum, particle_pos, particle_weight = _load_mitsuba_star_and_particle_lights(
+            source, snum, ptype, center, orientation, view_dir, up, fov, pf,
+            sprite_ptype, particle_light_n, particle_weight_field, verbose)
 
-        particle_pos = particle_weight = None
-        if particle_light_n > 0:
-            from .mitsuba_backend import sum_rhd_bands
-            if particle_weight_field == "Masses":
-                pw = pf.mass
-            elif particle_weight_field in pf:
-                pw = pf[particle_weight_field]
-            else:
-                # Not already loaded (only `field`/`color_field` were requested
-                # above) -- a small extra snapshot read for this one field,
-                # same ptype, only when the caller actually asks for a
-                # non-default weight (e.g. 'PhotonEnergy' on an RHD snapshot).
-                wpf = load_particles(source, snum=snum, ptype=ptype, fields=[particle_weight_field],
-                                     center=center, orientation=orientation, view_dir=view_dir, up=up,
-                                     rcut=(3 * fov if fov else None), verbose=False)
-                pw = wpf[particle_weight_field]
-            particle_pos, particle_weight = pf.pos, sum_rhd_bands(pw)
+        mesh_shell_cube = None
+        if mesh_shell_field is True or mesh_shell_field == field:
+            mesh_shell_cube = cube
+        elif mesh_shell_field == color_field:
+            mesh_shell_cube = color_cube
+        elif mesh_shell_field:
+            mesh_shell_cube = grid_field(pf, mesh_shell_field, res=res, size=fov, center=(0, 0, 0),
+                                         des_ngb=des_ngb, verbose=verbose)
 
         from .mitsuba_backend import render_mitsuba
-        rgb = render_mitsuba(cube, tf, size=fov, color_cube=color_cube, pixels=pixels, spp=spp,
-                             sigma_scale=sigma_scale, albedo_scale=albedo_scale, phase_g=phase_g,
-                             max_depth=max_depth, ambient_radiance=ambient_radiance, ambient_color=ambient_color,
-                             envmap_path=envmap_path, envmap_scale=envmap_scale,
-                             central_source_radiance=central_source_radiance, central_source_pos=central_source_pos,
-                             central_source_radius=central_source_radius, central_source_color=central_source_color,
-                             star_pos=star_pos, star_luminosity=star_lum, star_radius=star_radius,
-                             star_color=star_color, star_scale=star_scale,
+        rgb = render_mitsuba(cube, tf, size=fov, color_cube=color_cube, pixels=pixels,
+                             star_pos=star_pos, star_luminosity=star_lum,
                              particle_pos=particle_pos, particle_weight=particle_weight, particle_n=particle_light_n,
-                             particle_radius=particle_radius, particle_color=particle_color,
-                             particle_scale=particle_scale, variant=mitsuba_variant, verbose=verbose)
+                             mesh_shell_cube=mesh_shell_cube,
+                             variant=mitsuba_variant, verbose=verbose, **mkw)
         image = np.concatenate([rgb, np.ones(rgb.shape[:2] + (1,), dtype=np.float32)], axis=-1)
         scene = dict(pf=pf, cube=cube, color_cube=color_cube, tf=tf, fov=fov)
 
@@ -283,18 +318,28 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
     tf_kwargs recognized here (popped, not forwarded further):
     backdrop_field (str, 'lines' only, default 'Density'), backdrop_alpha_scale
     (float, 'lines' only, default transfer.glow's -- keeps the backdrop faint
-    so the lines read as the subject, not the gas), sprite_ptype (int,
-    optional -- voxelize this ptype's positions as emissive sprites into the
-    same cube, luminosity from mass), line_* (any fieldlines.render_fieldlines
-    kwarg, e.g. line_n_lines, line_radius_cells, line_cmap, line_emissive),
-    plus whatever's left over is forwarded to the backdrop TF builder
-    (shells' n_layers/width, etc).
+    so the lines read as the subject, not the gas), line_* (any
+    fieldlines.render_fieldlines/integrate_lines kwarg, e.g. line_n_lines,
+    line_cmap; line_radius_cells/line_emissive are raymarch-voxelization-only).
+
+    backend='raymarch': lines/sprites voxelize into a shared emission cube,
+    composited in the same march as the backdrop (design doc §4.1). Also
+    recognizes sprite_ptype (voxelize this ptype as emissive sprites).
+
+    backend='mitsuba': lines render as either a chain of small emissive
+    spheres or real (non-emitting) curve geometry -- see mitsuba_backend.py's
+    render_mitsuba `field_line_mode`/`field_line_*` params, recognized here
+    directly (unprefixed). Also recognizes the same lighting kwargs as
+    render_snapshot's main mitsuba branch (_pop_mitsuba_lighting_kwargs) --
+    sprite_ptype/particle_light_n add REAL emissive spheres here (not
+    voxelized), since mitsuba has no shared cube to voxelize into.
     """
-    if backend != "raymarch":
-        raise NotImplementedError(f"style='{style}' is raymarch-only (field lines/sprites voxelize into "
-                                  f"the shared cube backend -- see this function's docstring); got backend='{backend}'")
+    if backend not in ("raymarch", "mitsuba"):
+        raise NotImplementedError(f"style='{style}' supports backend='raymarch'/'mitsuba' only "
+                                  f"(field lines need either a shared voxelizable cube or mitsuba geometry); "
+                                  f"got backend='{backend}'")
     if pixels is None:
-        pixels = 2048
+        pixels = 2048 if backend == "raymarch" else 512
 
     backdrop_field = tf_kwargs.pop("backdrop_field", "Density")
     # Dimmer than glow()'s own general-purpose default (0.08): here the
@@ -305,8 +350,26 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
     # style='shells+lines' branch builds its backdrop via transfer.shells,
     # which doesn't take this parameter).
     backdrop_alpha_scale = tf_kwargs.pop("backdrop_alpha_scale", 0.045)
-    sprite_ptype = tf_kwargs.pop("sprite_ptype", None)
-    line_kwargs = {k[len("line_"):]: tf_kwargs.pop(k) for k in list(tf_kwargs) if k.startswith("line_")}
+
+    if backend == "raymarch":
+        sprite_ptype = tf_kwargs.pop("sprite_ptype", None)
+        line_kwargs = {k[len("line_"):]: tf_kwargs.pop(k) for k in list(tf_kwargs) if k.startswith("line_")}
+    else:  # mitsuba
+        mkw = _pop_mitsuba_lighting_kwargs(tf_kwargs)
+        sprite_ptype = mkw.pop("sprite_ptype")
+        particle_light_n = mkw.pop("particle_light_n")
+        particle_weight_field = mkw.pop("particle_weight_field")
+        mitsuba_variant = mkw.pop("mitsuba_variant")
+        line_kwargs = {k[len("line_"):]: tf_kwargs.pop(k) for k in list(tf_kwargs) if k.startswith("line_")}
+        line_cmap = line_kwargs.pop("cmap", "cool")
+        line_kwargs.pop("radius_cells", None)  # raymarch-voxelization-only, not meaningful here
+        line_kwargs.pop("emissive", None)
+        field_line_mode = tf_kwargs.pop("field_line_mode", "emissive_spheres")
+        field_line_radius = tf_kwargs.pop("field_line_radius", None)
+        field_line_emissive = tf_kwargs.pop("field_line_emissive", 3.0)
+        field_line_stride = tf_kwargs.pop("field_line_stride", 2)
+        field_line_bsdf = tf_kwargs.pop("field_line_bsdf", None)
+        field_line_curve_dir = tf_kwargs.pop("field_line_curve_dir", None)
 
     load_fields = [field, backdrop_field] if style == "lines" else [field, f"{field}.mag"]
     pf = load_particles(source, snum=snum, ptype=ptype, fields=load_fields, center=center,
@@ -319,15 +382,22 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
     M = Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
     _fix_boxsize(M)
 
-    emission_rgb, emission_sigma = _fieldlines.render_fieldlines(
-        pf, field, size=fov, res=res, des_ngb=des_ngb, meshoid_instance=M, verbose=verbose, **line_kwargs)
-
-    if sprite_ptype is not None:
-        spf = load_particles(source, snum=snum, ptype=sprite_ptype, fields=[], center=center,
-                             orientation=orientation, view_dir=view_dir, up=up,
-                             rcut=(3 * fov if fov else None), verbose=verbose)
-        srgb, ssigma = _sprites.voxelize_sprites(spf.pos, size=fov, res=res, luminosity=spf.mass)
-        emission_rgb, emission_sigma = _sprites.combine_emission((emission_rgb, emission_sigma), (srgb, ssigma))
+    if backend == "raymarch":
+        emission_rgb, emission_sigma = _fieldlines.render_fieldlines(
+            pf, field, size=fov, res=res, des_ngb=des_ngb, meshoid_instance=M, verbose=verbose, **line_kwargs)
+        if sprite_ptype is not None:
+            spf = load_particles(source, snum=snum, ptype=sprite_ptype, fields=[], center=center,
+                                 orientation=orientation, view_dir=view_dir, up=up,
+                                 rcut=(3 * fov if fov else None), verbose=verbose)
+            srgb, ssigma = _sprites.voxelize_sprites(spf.pos, size=fov, res=res, luminosity=spf.mass)
+            emission_rgb, emission_sigma = _sprites.combine_emission((emission_rgb, emission_sigma), (srgb, ssigma))
+    else:  # mitsuba
+        lines, color_values = _fieldlines.integrate_lines(
+            pf, field, size=fov, res=res, des_ngb=des_ngb, meshoid_instance=M, verbose=verbose, **line_kwargs)
+        line_colors = _fieldlines.line_colors_from_values(color_values, cmap=line_cmap)
+        star_pos, star_lum, particle_pos, particle_weight = _load_mitsuba_star_and_particle_lights(
+            source, snum, ptype, center, orientation, view_dir, up, fov, pf,
+            sprite_ptype, particle_light_n, particle_weight_field, verbose)
 
     if style == "lines":
         backdrop_cube = grid_field(pf, backdrop_field, res=res, size=fov, center=(0, 0, 0),
@@ -347,10 +417,22 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
                                       low_pct=low_pct if low_pct is not None else 50.0,
                                       high_pct=high_pct if high_pct is not None else 99.9, **tf_kwargs)
 
-    image = render_volume(backdrop_cube, backdrop_tf, size=fov, pixels=pixels, supersample=supersample,
-                          shading=shading, light_dir=light, ambient=ambient, ao=ao, fog=fog,
-                          background=background, emission_cube=emission_rgb,
-                          emission_sigma_cube=emission_sigma, verbose=verbose)
+    if backend == "raymarch":
+        image = render_volume(backdrop_cube, backdrop_tf, size=fov, pixels=pixels, supersample=supersample,
+                              shading=shading, light_dir=light, ambient=ambient, ao=ao, fog=fog,
+                              background=background, emission_cube=emission_rgb,
+                              emission_sigma_cube=emission_sigma, verbose=verbose)
+    else:  # mitsuba
+        from .mitsuba_backend import render_mitsuba
+        rgb = render_mitsuba(backdrop_cube, backdrop_tf, size=fov, pixels=pixels,
+                             star_pos=star_pos, star_luminosity=star_lum,
+                             particle_pos=particle_pos, particle_weight=particle_weight, particle_n=particle_light_n,
+                             field_lines=lines, field_line_colors=line_colors, field_line_mode=field_line_mode,
+                             field_line_radius=field_line_radius, field_line_emissive=field_line_emissive,
+                             field_line_stride=field_line_stride, field_line_bsdf=field_line_bsdf,
+                             field_line_curve_dir=field_line_curve_dir, variant=mitsuba_variant,
+                             verbose=verbose, **mkw)
+        image = np.concatenate([rgb, np.ones(rgb.shape[:2] + (1,), dtype=np.float32)], axis=-1)
 
     if fname:
         sb = None
@@ -364,6 +446,7 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
                           background="black" if background == (0, 0, 0) else background)
 
     if return_scene:
-        return image, dict(pf=pf, cube=backdrop_cube, tf=backdrop_tf,
-                           emission_rgb=emission_rgb, emission_sigma=emission_sigma, fov=fov)
+        extra = dict(emission_rgb=emission_rgb, emission_sigma=emission_sigma) if backend == "raymarch" \
+            else dict(lines=lines, line_colors=line_colors)
+        return image, dict(pf=pf, cube=backdrop_cube, tf=backdrop_tf, fov=fov, **extra)
     return image

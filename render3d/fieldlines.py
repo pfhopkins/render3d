@@ -276,6 +276,22 @@ def _voxelize_polyline(cube_sigma, cube_rgb, res, size, pts, n, colors_rgb, radi
                     cube_rgb[i, j, k, 2] += w * colors_rgb[p, 2]
 
 
+def line_colors_from_values(color_values, cmap: str = "cool", color_low_pct=1.0, color_high_pct=99.0
+                            ) -> np.ndarray:
+    """One RGB color per line, from one scalar per line (e.g. mean |B| along
+    it) mapped through `cmap` with a percentile-clipped range -- shared by
+    fieldlines.voxelize_lines (raymarch backend) and
+    mitsuba_backend.py's curve/sphere-chain field-line rendering, so both
+    backends color the same streamline set consistently."""
+    color_values = np.asarray(color_values, dtype=float)
+    lo, hi = np.percentile(color_values, [color_low_pct, color_high_pct]) if len(color_values) > 1 else (0.0, 1.0)
+    if hi <= lo:
+        hi = lo + 1.0
+    cm = matplotlib.colormaps[cmap]
+    norm = np.clip((color_values - lo) / (hi - lo), 0, 1)
+    return cm(norm)[:, :3]
+
+
 def voxelize_lines(lines, res: int, size: float, color_values=None, cmap: str = "cool",
                    color_low_pct=1.0, color_high_pct=99.0, radius_cells: int = 1,
                    emissive: float = 0.7) -> Tuple[np.ndarray, np.ndarray]:
@@ -292,13 +308,7 @@ def voxelize_lines(lines, res: int, size: float, color_values=None, cmap: str = 
 
     if color_values is None:
         color_values = np.ones(len(lines))
-    color_values = np.asarray(color_values, dtype=float)
-    lo, hi = np.percentile(color_values, [color_low_pct, color_high_pct]) if len(color_values) > 1 else (0.0, 1.0)
-    if hi <= lo:
-        hi = lo + 1.0
-    cm = matplotlib.colormaps[cmap]
-    norm = np.clip((color_values - lo) / (hi - lo), 0, 1)
-    line_colors = cm(norm)[:, :3]
+    line_colors = line_colors_from_values(color_values, cmap, color_low_pct, color_high_pct)
 
     sigma_per_point = emissive / max(radius_cells, 1)
     for line, color in zip(lines, line_colors):
@@ -314,37 +324,20 @@ def voxelize_lines(lines, res: int, size: float, color_values=None, cmap: str = 
     return cube_rgb.astype(np.float32), cube_sigma.astype(np.float32)
 
 
-def render_fieldlines(pf: ParticleField, field: str, size: float, res: int = 192,
-                      n_lines: int = 60, seed_mode: str = "density_weighted",
-                      seed_array: Optional[np.ndarray] = None, seed_radius: Optional[float] = None,
-                      seed_r_in: Optional[float] = None, seed_r_out: Optional[float] = None,
-                      step_frac: float = 0.5,
-                      max_length_frac: float = 3.0, radius_cells: int = 1, cmap: str = "cool",
-                      emissive: float = 0.7, des_ngb: int = 32,
-                      meshoid_instance: Optional[Meshoid] = None, verbose: bool = True
-                      ) -> Tuple[np.ndarray, np.ndarray]:
-    """End-to-end: grid `field` (a vector field name, e.g. 'MagneticField')
-    to component cubes, seed and integrate streamlines, voxelize into an
-    emission (rgb) + opacity (sigma) cube pair at the same res^3/size as the
-    volumetric backdrop, ready to hand to raymarch.render_volume's
-    `emission_cube`/`emission_sigma_cube`.
-
-    `n_lines=60`/`radius_cells=1`/`emissive=0.7` [tuned 2026-07-31, deviates
-    from the design doc's original n_lines=300/radius_cells=1-2 sketch]: the
-    higher-line-count/thicker-tube combination visually saturated into solid
-    overlapping "tubes filling the frame" rather than legible individual
-    filaments, confirmed on forgedinfire at res=128-256 -- these values are
-    what actually produced distinguishable streamlines with visible
-    occlusion/color variation in testing. Still an early default, not a
-    tuned-against-real-images Phase 4 value; revisit then.
-
-    `cmap='cool'` [changed 2026-07-31 from 'viridis']: api.py's `style='lines'`
-    pairs this with a warm `glow()` Density backdrop (`heat_redyellow`,
-    black->red->yellow->white) -- viridis's own high end is also yellow-green,
-    so lines and backdrop competed for the same hue and lines "blurred into
-    the background" (Phil, 2026-07-31). `cool` (cyan->magenta) has no warm
-    end at all, so it stays visually separated from any warm backdrop
-    regardless of |field| value."""
+def integrate_lines(pf: ParticleField, field: str, size: float, res: int = 192,
+                    n_lines: int = 60, seed_mode: str = "density_weighted",
+                    seed_array: Optional[np.ndarray] = None, seed_radius: Optional[float] = None,
+                    seed_r_in: Optional[float] = None, seed_r_out: Optional[float] = None,
+                    step_frac: float = 0.5, max_length_frac: float = 3.0, des_ngb: int = 32,
+                    meshoid_instance: Optional[Meshoid] = None, verbose: bool = True):
+    """Grid `field` (a vector field name, e.g. 'MagneticField') to component
+    cubes, seed and integrate streamlines. Returns `(lines, color_values)` --
+    `lines` a list of (n_i,3) polylines, `color_values` one scalar (mean
+    |field| along each line) per line, ready for either
+    `voxelize_lines()`/`render_fieldlines()` (raymarch backend) or
+    mitsuba_backend.py's curve/sphere-chain rendering (mitsuba backend) --
+    factored out so both backends integrate the SAME streamlines rather than
+    each re-implementing seeding/integration."""
     from .gridding import _fix_boxsize
     boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
     M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
@@ -374,7 +367,44 @@ def render_fieldlines(pf: ParticleField, field: str, size: float, res: int = 192
             continue
         gi = np.clip(((line + size / 2.0) / cell - 0.5).round().astype(int), 0, res - 1)
         color_values.append(float(np.mean(Vmag[gi[:, 0], gi[:, 1], gi[:, 2]])))
+    return lines, color_values
 
+
+def render_fieldlines(pf: ParticleField, field: str, size: float, res: int = 192,
+                      n_lines: int = 60, seed_mode: str = "density_weighted",
+                      seed_array: Optional[np.ndarray] = None, seed_radius: Optional[float] = None,
+                      seed_r_in: Optional[float] = None, seed_r_out: Optional[float] = None,
+                      step_frac: float = 0.5,
+                      max_length_frac: float = 3.0, radius_cells: int = 1, cmap: str = "cool",
+                      emissive: float = 0.7, des_ngb: int = 32,
+                      meshoid_instance: Optional[Meshoid] = None, verbose: bool = True
+                      ) -> Tuple[np.ndarray, np.ndarray]:
+    """End-to-end (raymarch backend): integrate_lines() + voxelize_lines()
+    into an emission (rgb) + opacity (sigma) cube pair at the same res^3/size
+    as the volumetric backdrop, ready to hand to raymarch.render_volume's
+    `emission_cube`/`emission_sigma_cube`.
+
+    `n_lines=60`/`radius_cells=1`/`emissive=0.7` [tuned 2026-07-31, deviates
+    from the design doc's original n_lines=300/radius_cells=1-2 sketch]: the
+    higher-line-count/thicker-tube combination visually saturated into solid
+    overlapping "tubes filling the frame" rather than legible individual
+    filaments, confirmed on forgedinfire at res=128-256 -- these values are
+    what actually produced distinguishable streamlines with visible
+    occlusion/color variation in testing. Still an early default, not a
+    tuned-against-real-images Phase 4 value; revisit then.
+
+    `cmap='cool'` [changed 2026-07-31 from 'viridis']: api.py's `style='lines'`
+    pairs this with a warm `glow()` Density backdrop (`heat_redyellow`,
+    black->red->yellow->white) -- viridis's own high end is also yellow-green,
+    so lines and backdrop competed for the same hue and lines "blurred into
+    the background" (Phil, 2026-07-31). `cool` (cyan->magenta) has no warm
+    end at all, so it stays visually separated from any warm backdrop
+    regardless of |field| value."""
+    lines, color_values = integrate_lines(pf, field, size, res=res, n_lines=n_lines, seed_mode=seed_mode,
+                                          seed_array=seed_array, seed_radius=seed_radius, seed_r_in=seed_r_in,
+                                          seed_r_out=seed_r_out, step_frac=step_frac,
+                                          max_length_frac=max_length_frac, des_ngb=des_ngb,
+                                          meshoid_instance=meshoid_instance, verbose=verbose)
     if verbose:
         print(f"fieldlines: voxelizing {len(lines)} lines into a {res}^3 emission cube...")
     return voxelize_lines(lines, res=res, size=size, color_values=color_values, cmap=cmap,
