@@ -916,7 +916,19 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
     pos_r = pos_c @ R.T
 
     if rcut is not None:
-        keep = np.max(np.abs(pos_r), axis=1) < rcut
+        # Real bug fixed 2026-08-01, found from Phil directly checking the
+        # numbers rather than accepting a plausible-sounding explanation:
+        # this used np.max(np.abs(pos_r), axis=1) < rcut -- an L-infinity
+        # (bounding CUBE) cut, not the Euclidean sphere cut this function's
+        # own docstring and the cylindrical-unwrap comment just below both
+        # already claimed ("rcut is a physical bounding-sphere cut"). A cube
+        # of half-width rcut lets particles out to sqrt(3)*rcut through in
+        # its corners -- confirmed directly: rcut=15000 let a particle at
+        # r=25133 AU through (sqrt(3)*15000=25980, matches). Real particles
+        # in that up-to-73%-further corner region become spurious
+        # reconstruction neighbors for query points near the loaded region's
+        # own corners/edges. Fixed to an actual Euclidean-norm sphere cut.
+        keep = np.sum(pos_r**2, axis=1) < rcut**2
         pos_r, mass, hsml = pos_r[keep], mass[keep], hsml[keep]
     else:
         keep = None
