@@ -442,6 +442,9 @@ def _angmom_axis_robust(pos: np.ndarray, vel: np.ndarray, mass: np.ndarray, rcut
     return z_last
 
 
+CYLINDRICAL_ORIENTATIONS = ("edgeon_cyl", "cylindrical")
+
+
 def _resolve_orientation(orientation, view_dir, up, pos, vel, mass, center, fov):
     """Return a 3x3 rotation matrix mapping world -> camera frame (camera looks along +z)."""
     if isinstance(orientation, np.ndarray) and orientation.shape == (3, 3):
@@ -462,7 +465,7 @@ def _resolve_orientation(orientation, view_dir, up, pos, vel, mass, center, fov)
     if isinstance(orientation, (tuple, list)) and len(orientation) == 3 and np.isscalar(orientation[0]):
         return return_rotation_matrix(orientation)
 
-    if orientation in ("faceon", "edgeon"):
+    if orientation in ("faceon", "edgeon") + CYLINDRICAL_ORIENTATIONS:
         rcut = fov if fov is not None else np.percentile(np.max(np.abs(pos - center), axis=1), 90)
         # Estimate the axis from the innermost well-resolved region, not from
         # `rcut` directly -- see _angmom_axis_robust docstring for why a
@@ -479,9 +482,89 @@ def _resolve_orientation(orientation, view_dir, up, pos, vel, mass, center, fov)
         R = np.array([xvec, yvec, zvec])
         if orientation == "edgeon":
             R = return_rotation_matrix((90, 0, 0)) @ R
+        # orientation in CYLINDRICAL_ORIENTATIONS: deliberately do NOT apply
+        # the extra 90-degree twist here -- leave R as the plain face-on
+        # basis [xvec, yvec, zvec] so the rotated frame's columns are exactly
+        # [x_disk, y_disk, z_L]. The nonlinear cylindrical-unwrap step
+        # (_cylindrical_unwrap, applied to positions only, after this
+        # function returns) needs x_disk and y_disk together to form the
+        # signed cylindrical radius, and z_L unchanged as the vertical axis
+        # -- see _cylindrical_unwrap's docstring for the full convention and
+        # its pfh_python source.
         return R
 
     raise ValueError(f"Could not resolve orientation={orientation!r}")
+
+
+def _cylindrical_unwrap(pos_faceon: np.ndarray) -> np.ndarray:
+    """'edgeon_cyl' / 'cylindrical' orientation: a coordinate transform
+    applied to PARTICLE POSITIONS ONLY (never vector fields -- it has no
+    consistent meaning for a vector, and HANDOFF/design intent is explicitly
+    "a coordinate transform applied to the particle positions... BEFORE
+    gridding", not a change to how field vectors are expressed) that
+    "unwraps" an edge-on view of a disky/axisymmetric-ish system to avoid the
+    front/back azimuthal foreshortening/overlap ambiguity of a plain
+    Cartesian edge-on projection.
+
+    Ported convention, not re-derived: Phil's pfh_python FIRE zoom-analysis
+    scripts build this exact transform throughout `superzoom_rad.py`
+    (`examine_torques`, `torque_map`, `szoom_inner_explore` -- all rotate
+    into `xyz = proj_matrix @ pos` with `proj_matrix = [x_vec, y_vec, z_vec]`,
+    `z_vec` = mass-weighted angular-momentum axis, i.e. exactly this
+    project's face-on frame, then plot
+    `xplot = sign(xyz[0]) * sqrt(xyz[0]**2 + xyz[1]**2); yplot = xyz[2]`)
+    and in `visualization/mm_coordinates.py`
+    (`coordinates_rotate(..., coordinates_cylindrical=1)`:
+    `x = x/abs(x) * sqrt(x*x + z*z)` in that function's own camera-frame
+    convention, same sign(x)*R idea). `pos_faceon` here must already be in
+    render3d's FACE-ON frame (columns = [x_disk, y_disk, z_L], i.e. what
+    `_resolve_orientation` returns for orientation in ('faceon',) +
+    CYLINDRICAL_ORIENTATIONS -- NOT the extra-90-degree-twisted 'edgeon'
+    frame, since x_disk and y_disk are both needed to form the radius.
+
+    Horizontal (image) axis = signed cylindrical radius
+        R_signed = sign(x_disk) * sqrt(x_disk**2 + y_disk**2)
+    A particle's horizontal position now tracks its true in-plane radius,
+    not just its foreshortened x_disk -- this is what removes the
+    "spiral arm curves/overlaps as it approaches the line of sight"
+    read of a plain Cartesian edge-on projection, and is why an
+    axisymmetric-ish structure (rings, spiral arms) reads as roughly
+    horizontal/radial bands instead of curved, overlapping features. The
+    sign of x_disk (i.e. which half of the disk, split by the plane
+    containing the angular-momentum axis and the original x_disk direction)
+    is preserved, so the near/far halves of the disk still land on opposite
+    sides of the image -- matches the "signed by which side of the
+    angular-momentum axis" spec.
+
+    Vertical (image) axis = -z_L, unchanged, matching plain 'edgeon's sign
+    convention exactly (see the `return_rotation_matrix((90, 0, 0)) @ R`
+    line above for why plain edgeon's vertical is -z_L, not +z_L) so the two
+    edge-on styles are directly, visually comparable side by side.
+
+    Depth (line-of-sight / camera axis, used for occlusion in the volumetric
+    march) = y_disk, UNCHANGED and reused, not dropped. The horizontal
+    transform above is intentionally lossy (not invertible -- two near-side
+    points at the same radius but different azimuth, e.g. phi=+30deg and
+    phi=-30deg, map to the same horizontal position), but reusing y_disk as
+    depth preserves the real spatial separation between such points for the
+    ray-marcher's occlusion/self-absorption instead of collapsing them onto
+    one voxel column. This is exactly plain 'edgeon's own depth axis too
+    (see _resolve_orientation: edgeon's rotation puts y_disk at position
+    [:, 2]) -- so 'edgeon_cyl' is best understood as "plain edgeon, but with
+    the horizontal axis replaced by a signed-radius unwrap," not an
+    unrelated new camera convention.
+    """
+    x_disk, y_disk, z_L = pos_faceon[:, 0], pos_faceon[:, 1], pos_faceon[:, 2]
+    r_cyl = np.sqrt(x_disk * x_disk + y_disk * y_disk)
+    # np.sign(0.0) == 0.0, which would collapse any exactly-on-axis particle
+    # to the horizontal origin regardless of r_cyl -- vanishingly unlikely
+    # for real particle data but guarded explicitly (>=0 -> +1) rather than
+    # silently relying on floating-point noise to avoid a real zero.
+    sign_x = np.where(x_disk >= 0.0, 1.0, -1.0)
+    horizontal = sign_x * r_cyl
+    vertical = -z_L
+    depth = y_disk
+    return np.column_stack([horizontal, vertical, depth])
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +651,15 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
     `fields` is a list of field names (literal dataset names, suffixed ops like
     'MagneticField.mag', or derived names like 'Temperature'). Coordinates,
     Masses, and a smoothing length are always loaded/derived regardless.
+
+    `orientation='edgeon_cyl'` (alias `'cylindrical'`): plain edge-on, but
+    with the horizontal image axis replaced by a signed cylindrical-radius
+    "unwrap" (ported from pfh_python's FIRE zoom-analysis convention -- see
+    `_cylindrical_unwrap`'s docstring for the exact transform, the source
+    functions it was ported from, and why this reads more clearly than plain
+    Cartesian edge-on for a disky/axisymmetric-ish system). Uses the same
+    angular-momentum-axis estimation as 'faceon'/'edgeon'; falls back the
+    same way if no well-defined axis is found.
     """
     reader = SnapshotReader(source, snum=snum, units_to_physical=units_to_physical, **kwargs)
     if reader.npart_total(ptype) < 1:
@@ -607,6 +699,17 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
     else:
         keep = None
 
+    if orientation in CYLINDRICAL_ORIENTATIONS:
+        # Nonlinear "unwrap" applied to POSITIONS ONLY, after rcut clipping
+        # (rcut is a physical bounding-sphere cut in the linear rotated
+        # frame, not a display-space one -- see _cylindrical_unwrap's
+        # docstring). Vector fields (out_fields, below) are rotated by R
+        # exactly as for every other orientation and are NOT further
+        # transformed here -- the cylindrical unwrap has no consistent
+        # meaning for a vector, only for the position used to place a
+        # particle in the render.
+        pos_r = _cylindrical_unwrap(pos_r)
+
     out_fields: Dict[str, np.ndarray] = {}
     for name in (fields or []):
         arr = _resolve_field(reader, name, ptype, pos, cen, reader.header)
@@ -620,6 +723,18 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
         header=reader.header, center=cen, center_rung=cen_rung, rotation=R,
         periodic=is_periodic, boxsize=reader.boxsize, ptype=ptype,
         cosmological=reader.cosmological, time=float(reader.header.get("Time", 1.0)),
+        # 'edgeon_cyl'/'cylindrical' deliberately reuse the SAME rotation
+        # matrix R as 'faceon' (see _resolve_orientation) -- the nonlinear
+        # cylindrical unwrap is a post-rotation transform on pos_r that R
+        # alone does not capture. gridding.py's disk cache key hashes
+        # meta['rotation'] as a proxy for "these positions," which is only
+        # valid for a pure linear rotation; record the orientation actually
+        # used here too so the cache key can distinguish 'faceon' from
+        # 'edgeon_cyl' (same R, different pos) instead of silently
+        # cache-hitting the wrong cube. Found as a real bug this session:
+        # the first edgeon_cyl render came back pixel-identical to the
+        # faceon render because of exactly this collision.
+        orientation=orientation if isinstance(orientation, str) else repr(orientation),
     )
     return ParticleField(pos=pos_r, mass=mass, hsml=hsml, fields=out_fields, meta=meta)
 

@@ -52,6 +52,16 @@ def _cache_key(pf: ParticleField, field: str, res: int, size: float, center, met
     h.update(np.asarray(center, dtype=float).tobytes())
     h.update(method.encode())
     h.update(pf.meta.get("rotation", np.eye(3)).tobytes())
+    # meta['rotation'] alone is NOT a sufficient proxy for "these particle
+    # positions" -- orientation='edgeon_cyl'/'cylindrical' deliberately
+    # reuses the exact same rotation matrix as 'faceon' (see
+    # snapshot_io._resolve_orientation) and then applies a nonlinear
+    # post-rotation coordinate transform that changes pf.pos without
+    # changing meta['rotation']. Without this, grid_field's disk cache
+    # silently returned the 'faceon' cube for an 'edgeon_cyl' request (real
+    # bug, found by a pixel-identical-images diff this session, 2026-07-31)
+    # since both hashed to the same key. Hash the orientation string too.
+    h.update(str(pf.meta.get("orientation", "")).encode())
     return h.hexdigest()[:24]
 
 
