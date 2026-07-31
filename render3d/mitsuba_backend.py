@@ -230,26 +230,75 @@ def _add_fieldline_curves(mi, scene_dict, lines, colors, radius, curve_dir, bsdf
         scene_dict[f"fieldline_curve{i}"] = {"type": "linearcurve", "filename": path, "bsdf": line_bsdf}
 
 
+def _shell_bsdf(color, bsdf, opacity):
+    """`opacity<1.0` wraps the surface bsdf in mitsuba's `mask` plugin --
+    stochastic partial transmission (some fraction of rays pass straight
+    through as if the surface weren't there), the actual mechanism for
+    "let light leak through a translucent shell/light-wrap" rather than a
+    fully opaque isosurface (Phil, 2026-07-31: "almost no bloom/wrap...
+    the bulk of it is still black" -- a fully opaque mesh blocks everything
+    behind it categorically; this is the fix, not just an exposure tweak).
+    Verified this `mask`+nested-bsdf-as-arbitrary-child-key dict form loads
+    and renders correctly in this mitsuba build before relying on it."""
+    inner = bsdf or {"type": "diffuse", "reflectance": {"type": "rgb", "value": [float(c) for c in color]}}
+    if opacity >= 1.0:
+        return inner
+    return {"type": "mask", "opacity": float(opacity), "nested": inner}
+
+
 def _add_shell_mesh(scene_dict, cube, size, obj_path, color=(1.0, 1.0, 1.0), emissive=None,
-                    bsdf=None, level=None, level_pct=90.0, log_space=None):
+                    bsdf=None, opacity=1.0, level=None, level_pct=90.0, log_space=None):
     """Design doc §5.5/§5.9: a REAL marching-cubes isosurface mesh (unlike
     curves, mesh shapes DO support `area` emitters properly in this mitsuba
     build -- verified directly, no `pdf_position` limitation here). `emissive`
     given -> self-glowing surface (a real alternative to the raymarch `shells`
-    style's translucent-layer look); omitted -> a lit, non-emitting surface
-    with real specular/diffuse response via `bsdf` (e.g. `{'type':'conductor'}`
-    for a metallic isosurface) -- something raymarch's layer-based shells
-    can't do at all."""
+    style's translucent-layer look); `bsdf` (used regardless of `emissive` --
+    a shape can be both self-emitting AND have a surface bsdf controlling how
+    incident light scatters/transmits) defaults to opaque diffuse; `opacity<1`
+    (see `_shell_bsdf`) lets background/interior light leak through instead."""
     from .shells import marching_cubes_mesh, write_obj
     verts, faces = marching_cubes_mesh(cube, size, level=level, level_pct=level_pct, log_space=log_space)
     write_obj(obj_path, verts, faces)
-    shape = {"type": "obj", "filename": obj_path}
+    shape = {"type": "obj", "filename": obj_path, "bsdf": _shell_bsdf(color, bsdf, opacity)}
     if emissive:
         shape["emitter"] = {"type": "area", "radiance": {"type": "rgb", "value": [emissive * c for c in color]}}
-    else:
-        shape["bsdf"] = bsdf or {"type": "diffuse", "reflectance": {"type": "rgb", "value": [float(c) for c in color]}}
     scene_dict["shell_mesh"] = shape
     return verts.shape[0], faces.shape[0]
+
+
+def _add_nested_shell_meshes(scene_dict, cube, size, obj_dir, colors=None, emissive_scale=3.0,
+                             bsdf=None, opacities=None, level_pcts=(60.0, 80.0, 95.0), log_space=None):
+    """Multiple isosurfaces (shells.nested_marching_cubes_shells), OUTER
+    (lowest level_pct, largest/faintest) to INNER (highest level_pct,
+    smallest/densest/brightest) -- addresses "so little structure visible,
+    very difficult to parse" by giving the render actual depth layers
+    instead of one flat blob. Defaults: brightness scales UP with level_pct
+    (denser cores glow more), opacity scales DOWN with level_pct (outer,
+    larger, lower-density layers are more translucent so inner structure and
+    background light show through them -- "more light able to leak through"
+    for the big foreground clumps specifically, biasing visibility toward
+    the denser inner cores per Phil's 2026-07-31 request) unless the caller
+    passes explicit `colors`/`opacities` lists (same length as `level_pcts`)."""
+    from .shells import nested_marching_cubes_shells, write_obj
+    import os
+    os.makedirs(obj_dir, exist_ok=True)
+    shells = nested_marching_cubes_shells(cube, size, level_pcts=level_pcts, log_space=log_space)
+    n = len(shells)
+    total_verts = total_faces = 0
+    for idx, (verts, faces, lp) in enumerate(shells):
+        frac = idx / max(n - 1, 1)  # 0 (outer/faint) -> 1 (inner/dense)
+        color = colors[idx] if colors else (1.0, 0.35 + 0.5 * frac, 0.1 + 0.3 * frac)
+        opacity = opacities[idx] if opacities else max(0.15, 1.0 - 0.7 * (1.0 - frac))
+        emissive = emissive_scale * (0.4 + 0.6 * frac)
+        path = os.path.join(obj_dir, f"shell_{idx}.obj")
+        write_obj(path, verts, faces)
+        scene_dict[f"shell_mesh{idx}"] = {
+            "type": "obj", "filename": path, "bsdf": _shell_bsdf(color, bsdf, opacity),
+            "emitter": {"type": "area", "radiance": {"type": "rgb", "value": [emissive * c for c in color]}},
+        }
+        total_verts += verts.shape[0]
+        total_faces += faces.shape[0]
+    return total_verts, total_faces
 
 
 def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
@@ -271,8 +320,11 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                    field_line_bsdf: Optional[dict] = None, field_line_curve_dir: Optional[str] = None,
                    mesh_shell_cube: Optional[np.ndarray] = None, mesh_shell_color=(1.0, 1.0, 1.0),
                    mesh_shell_emissive: Optional[float] = None, mesh_shell_bsdf: Optional[dict] = None,
+                   mesh_shell_opacity: float = 1.0,
                    mesh_shell_level: Optional[float] = None, mesh_shell_level_pct: float = 90.0,
                    mesh_shell_log_space: Optional[bool] = None, mesh_shell_obj_path: Optional[str] = None,
+                   mesh_shell_n_layers: int = 1, mesh_shell_level_pcts=(60.0, 80.0, 95.0),
+                   mesh_shell_obj_dir: Optional[str] = None,
                    rng: Optional[np.random.Generator] = None,
                    variant: str = "llvm_ad_rgb", verbose: bool = True
                    ) -> np.ndarray:
@@ -323,6 +375,23 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
     shells.marching_cubes_mesh. `mesh_shell_obj_path` defaults to
     `~/.cache/render3d/meshes/shell.obj` (mitsuba's `obj` shape plugin is
     file-based, same pattern as the curve plugins).
+
+    `mesh_shell_opacity<1.0`: light-wrap/leak-through control (Phil,
+    2026-07-31: a single fully-opaque shell reads as "almost no bloom/wrap,
+    bulk still black" -- it categorically blocks everything behind it).
+    Wraps the surface bsdf in mitsuba's `mask` plugin (stochastic partial
+    transmission); e.g. 0.3-0.5 lets background/interior light bleed through
+    a translucent-looking shell instead of a hard opaque silhouette.
+
+    `mesh_shell_n_layers>1`: NESTED shells at `mesh_shell_level_pcts`
+    (outer/faint/large -> inner/bright/dense, see
+    shells.nested_marching_cubes_shells) instead of one single-level mesh --
+    gives the render actual depth structure (an isosurface alone showed
+    "hints of structure... very difficult to parse"; nested layers with
+    brightness increasing and opacity decreasing toward the dense inner
+    cores let the denser clumps read as glowing through the surrounding
+    envelope rather than one flat uniform blob). `mesh_shell_obj_dir`
+    (default `~/.cache/render3d/meshes/`) holds one file per layer.
     """
     mi = _ensure_mitsuba(variant)
     res = cube.shape[0]
@@ -443,11 +512,19 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
         if verbose:
             print(f"mitsuba: added {len(field_lines)} field lines (mode={field_line_mode})")
 
-    if mesh_shell_cube is not None:
+    if mesh_shell_cube is not None and mesh_shell_n_layers > 1:
+        obj_dir = mesh_shell_obj_dir or os.path.expanduser("~/.cache/render3d/meshes")
+        pcts = mesh_shell_level_pcts if len(mesh_shell_level_pcts) == mesh_shell_n_layers else \
+            np.linspace(60.0, 95.0, mesh_shell_n_layers).tolist()
+        n_verts, n_faces = _add_nested_shell_meshes(scene_dict, mesh_shell_cube, size, obj_dir,
+                                                    bsdf=mesh_shell_bsdf, level_pcts=pcts, log_space=mesh_shell_log_space)
+        if verbose:
+            print(f"mitsuba: added {mesh_shell_n_layers} nested shell meshes ({n_verts} verts, {n_faces} faces total)")
+    elif mesh_shell_cube is not None:
         obj_path = mesh_shell_obj_path or os.path.expanduser("~/.cache/render3d/meshes/shell.obj")
         n_verts, n_faces = _add_shell_mesh(scene_dict, mesh_shell_cube, size, obj_path,
                                            color=mesh_shell_color, emissive=mesh_shell_emissive,
-                                           bsdf=mesh_shell_bsdf, level=mesh_shell_level,
+                                           bsdf=mesh_shell_bsdf, opacity=mesh_shell_opacity, level=mesh_shell_level,
                                            level_pct=mesh_shell_level_pct, log_space=mesh_shell_log_space)
         if verbose:
             print(f"mitsuba: added marching-cubes shell mesh ({n_verts} verts, {n_faces} faces)")

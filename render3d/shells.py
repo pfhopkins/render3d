@@ -50,6 +50,28 @@ def marching_cubes_mesh(cube: np.ndarray, size: float, level: Optional[float] = 
     return verts_phys.astype(np.float64), faces.astype(np.int64)
 
 
+def nested_marching_cubes_shells(cube: np.ndarray, size: float, level_pcts=(60.0, 80.0, 95.0),
+                                 log_space: Optional[bool] = None) -> list:
+    """Multiple isosurfaces at different percentile thresholds -- the mesh
+    analogue of transfer.shells()'s nested-layers concept, but as real
+    geometry instead of stacked Gaussian opacity layers (design doc §5.5:
+    "true surfaces ... where the mitsuba backend pays off"). One level alone
+    reads as a single opaque blob with almost no internal structure visible
+    (Phil, 2026-07-31: "so little... very difficult" to parse); nested
+    shells at increasing density thresholds give real depth layers -- an
+    outer, larger, LOWER-density surface (the bulk of what's above the
+    weakest threshold) and inner, smaller, denser cores nested within it,
+    each paired with its own opacity/brightness by the caller (see
+    mitsuba_backend.py's `mesh_shell_levels=` -- typically fainter/more
+    translucent outer layers, brighter/more opaque inner cores, so light
+    from the dense cores can read as glowing through the surrounding
+    envelope rather than everything being one flat uniform-brightness blob).
+    Returns a list of `(vertices, faces, level_pct)` tuples, one per level,
+    outermost (lowest level_pct) first."""
+    return [(*marching_cubes_mesh(cube, size, level_pct=lp, log_space=log_space), lp)
+            for lp in sorted(level_pcts)]
+
+
 def write_obj(path: str, vertices: np.ndarray, faces: np.ndarray):
     """Minimal Wavefront OBJ writer. mitsuba's `obj` shape plugin loads
     triangle meshes from a standard file -- same file-based pattern this

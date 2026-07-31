@@ -109,6 +109,10 @@ def _pop_mitsuba_lighting_kwargs(tf_kwargs):
     kw["mesh_shell_level_pct"] = tf_kwargs.pop("mesh_shell_level_pct", 90.0)
     kw["mesh_shell_log_space"] = tf_kwargs.pop("mesh_shell_log_space", None)
     kw["mesh_shell_obj_path"] = tf_kwargs.pop("mesh_shell_obj_path", None)
+    kw["mesh_shell_opacity"] = tf_kwargs.pop("mesh_shell_opacity", 1.0)
+    kw["mesh_shell_n_layers"] = tf_kwargs.pop("mesh_shell_n_layers", 1)
+    kw["mesh_shell_level_pcts"] = tf_kwargs.pop("mesh_shell_level_pcts", (60.0, 80.0, 95.0))
+    kw["mesh_shell_obj_dir"] = tf_kwargs.pop("mesh_shell_obj_dir", None)
     return kw
 
 
