@@ -12,6 +12,15 @@ from typing import Optional
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
+import matplotlib.patheffects as path_effects
+
+# A dark stroke around white label text keeps it legible regardless of what's
+# under it -- found necessary once the mitsuba backend's bright ambient-sky
+# background made plain white text nearly invisible (Phil, 2026-07-31: caught
+# from an intermediate/archived render, not the final one -- exactly why
+# saving iteration images along the way matters). Barely visible against the
+# raymarch/splat convention's black background, so safe as a universal default.
+_TEXT_OUTLINE = [path_effects.withStroke(linewidth=2.5, foreground="black")]
 
 
 def stretch_to_uint8(image: np.ndarray, mode: str = "arcsinh", scale="auto",
@@ -109,7 +118,8 @@ def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto
             _draw_scalebar(ax, w, h, **scalebar)
         if panel_label:
             ax.text(0.03, 0.95, panel_label, transform=ax.transAxes, color="white",
-                    fontsize=10, fontweight="bold", va="top", ha="left", clip_on=True)
+                    fontsize=10, fontweight="bold", va="top", ha="left", clip_on=True,
+                    path_effects=_TEXT_OUTLINE)
 
         # bbox_inches=None (not 'tight') -- explicitly defers to the rcParam
         # override above rather than matplotlib's own bbox_inches=None default
@@ -132,8 +142,10 @@ def _draw_scalebar(ax, w, h, length_px, label, color="white", y_frac=0.06, x_fra
     x0 = x_frac * w
     y0 = y_frac * h
     bar_h = 0.008 * h
-    ax.add_patch(plt.Rectangle((x0, y0), length_px, bar_h, color=color, linewidth=0))
-    ax.text(x0, y0 + bar_h + 0.008 * h, label, color=color, fontsize=11, va="bottom", ha="left", clip_on=True)
+    ax.add_patch(plt.Rectangle((x0, y0), length_px, bar_h, facecolor=color, linewidth=1.2,
+                               edgecolor="black" if color != "black" else "white"))
+    ax.text(x0, y0 + bar_h + 0.008 * h, label, color=color, fontsize=11, va="bottom", ha="left", clip_on=True,
+           path_effects=_TEXT_OUTLINE)
 
 
 def build_panel_label(field: Optional[str] = None, style: Optional[str] = None,

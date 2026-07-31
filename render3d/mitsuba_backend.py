@@ -1,0 +1,285 @@
+"""Mitsuba 3 hero-render backend (design doc §5.9, D4). Physically-based
+volumetric ray tracing over the SAME cube/TF this project's raymarch backend
+uses -- real self-shadowing and multiple scattering instead of raymarch's
+emission/absorption approximation, which is the actual payoff of this
+backend (design doc: "at least one hero image that visibly beats the
+raymarch equivalent (self-shadowing/GI)").
+
+**Deviation from the original design doc sketch, recorded here permanently
+[2026-07-31]:** §5.9 planned `emission = TF color x bias` (a self-emissive
+medium, directly analogous to raymarch's glowing-gas look). Verified
+directly against this project's installed mitsuba (3.9.0) and the official
+plugin reference (readthedocs) that the `heterogeneous` medium plugin has
+NO emission parameter (only `albedo`/`sigma_t`/`scale`/`phase`/
+`sample_emitters`), and mitsuba's emitter plugins have no volumetric/
+participating-media emitter type either -- self-emissive fog/fire is not a
+built-in mitsuba 3 capability without a custom plugin, which is out of scope
+here. Instead of one fixed workaround, this backend exposes several REAL
+light sources a caller can mix and match (Phil, 2026-07-31 -- these aren't
+mutually exclusive, compose freely):
+
+- `ambient_radiance`: flat constant/environment fill light -- simple,
+  reliable, the "something is illuminating this" baseline.
+- `central_source_radiance`: a single bright emissive sphere at (by default)
+  the scene origin -- physically motivated for an accreting-BH snapshot
+  specifically (the real accretion disk/corona IS a dominant central light
+  source in these systems), not just an aesthetic default.
+- `particle_pos`/`particle_weight`: a swarm of small emissive spheres at a
+  weighted SUBSAMPLE of gas particle positions -- the "fake emission via
+  embedded lights" approach, offered deliberately as an option (not a
+  silent default) since it's genuinely useful for some cases (e.g. showing
+  where mass/luminosity actually concentrates) even though it isn't a true
+  re-derivation of radiative transfer. `particle_weight` can be plain mass,
+  OR (see `mass_or_rhd_weight` in api.py / this module's `sum_rhd_bands`)
+  a snapshot's own on-the-fly RHD solve output (`PhotonEnergy`, summed
+  across bands) when available -- NOT re-solving transport, just reusing
+  real information the sim already computed as a lighting-weight heuristic.
+  Not every GIZMO snapshot has RHD fields; falls back to mass if absent.
+- `star_pos`/`star_luminosity`: the original design-doc "stars as small
+  emissive spheres" (§5.9) -- distinct from `particle_pos` in that these are
+  meant for actual star/BH PARTICLES (a whole ptype, no subsampling needed
+  since there are far fewer of them), not a heuristic gas-particle swarm.
+
+Texture/"3D pop" controls (Phil, 2026-07-31: the default look is soft/hazy,
+more "impressionist" than crisply 3D -- wanted real knobs to vary that, not
+just accept the default): `phase_g` (Henyey-Greenstein anisotropy, -1..1,
+0=isotropic/default -- forward-scattering g>0 concentrates light into
+tighter glowing streaks around bright sources, sharper-reading; strong
+backscatter g<0 reads harder-edged/smokier) and `albedo_scale` (<1 pushes
+the medium toward absorption-dominated -- harder silhouettes, more contrast,
+less soft glow; >1 pushes toward multiple-scattering-dominated -- softer,
+brighter, hazier). `max_depth` also matters here: low depth caps how much
+multi-scatter haze can build up (sharper, more single-scatter-dominated);
+high depth is smoother/softer. The TF's own `gamma`/`alpha_scale` (already
+exposed via cloud()/phase()) ALSO affect this by reshaping sigma_t's density
+contrast -- steeper gamma = sharper transitions -- so "sharpness" isn't one
+knob, it's several that compose; no single "sharpness=" convenience wrapper
+is provided since the design doc's "every knob cheap to reach, don't bake in
+one correct answer" principle (§5a) applies here too.
+
+Environment: mitsuba 3.9.0 installs cleanly on this project's Python 3.14
+stack (`llvm_ad_rgb`/`scalar_rgb` CPU variants both verified working) --
+the design doc's py3.12-venv-plus-subprocess fallback (D4) was NOT needed.
+"""
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import numpy as np
+
+from .transfer import TransferFunction, LUT_N
+
+_MITSUBA_VARIANT_SET = False
+
+
+def _ensure_mitsuba(variant: str = "llvm_ad_rgb"):
+    global _MITSUBA_VARIANT_SET
+    import mitsuba as mi
+    if not _MITSUBA_VARIANT_SET:
+        mi.set_variant(variant)
+        _MITSUBA_VARIANT_SET = True
+    return mi
+
+
+def sum_rhd_bands(field_array: np.ndarray) -> np.ndarray:
+    """Sum a multi-band RHD quantity (e.g. `pf['PhotonEnergy']`, shape (N,
+    n_bands)) down to one scalar per particle -- the natural per-particle
+    "how much radiation is actually here" weight for `particle_weight=`,
+    sourced from the snapshot's own on-the-fly RHD solve rather than a
+    heuristic like mass. Not every GIZMO snapshot has this; the caller
+    should check `'PhotonEnergy' in pf` (or equivalent) before using it and
+    fall back to mass otherwise -- this is a heuristic re-use of real
+    simulation output as a lighting weight, not a re-derivation of transport."""
+    arr = np.asarray(field_array)
+    return arr.sum(axis=-1) if arr.ndim > 1 else arr
+
+
+def _lut_lookup(log_cube: np.ndarray, vmin: float, inv_step: float, lut: np.ndarray) -> np.ndarray:
+    """Vectorized version of raymarch._march's per-sample LUT indexing,
+    applied once per VOXEL instead of once per ray-sample -- cheap even at
+    384^3 since it's a single vectorized numpy pass, no need for numba."""
+    idx = np.clip(np.round((log_cube - vmin) * inv_step).astype(np.int64), 0, LUT_N - 1)
+    return lut[idx]
+
+
+def cube_to_medium(cube: np.ndarray, tf: TransferFunction, size: float,
+                   color_cube: Optional[np.ndarray] = None, sigma_scale: float = 1.0,
+                   albedo_scale: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Map a gridded cube + TransferFunction to (sigma_t, albedo) grids for a
+    mitsuba `heterogeneous` medium. `sigma_t` is converted from raymarch's
+    "opacity per grid cell" convention to mitsuba's "absorption per unit
+    world-space length" (divide by cell size) -- these are NOT the same
+    units, and skipping this conversion makes the medium wildly too opaque
+    or too transparent depending on `size`/`res`. `albedo` comes directly
+    from the TF's color (or `tf.color_lut`, for two-field 'phase' TFs) --
+    see this module's docstring for why there's no separate emission term.
+    `albedo_scale`: texture/"3D pop" knob, see module docstring."""
+    res = cube.shape[0]
+    cell = size / res
+    log_cube = np.full(cube.shape, tf.vmin - 10.0, dtype=np.float64)
+    mask = cube > 0
+    log_cube[mask] = np.log10(cube[mask])
+    vmin, inv_step = tf.index_scale()
+    rgba = _lut_lookup(log_cube, vmin, inv_step, tf.lut)
+    sigma_t = (rgba[..., 3] / cell) * sigma_scale
+
+    if tf.is_two_field():
+        if color_cube is None:
+            raise ValueError("tf.is_two_field() is True but no color_cube was given to cube_to_medium")
+        clog = np.full(color_cube.shape, tf.color_vmin - 10.0, dtype=np.float64)
+        cmask = color_cube > 0
+        clog[cmask] = np.log10(color_cube[cmask])
+        cvmin, cinv = tf.color_index_scale()
+        albedo = _lut_lookup(clog, cvmin, cinv, tf.color_lut)
+    else:
+        albedo = rgba[..., :3]
+
+    return sigma_t.astype(np.float32), np.clip(albedo * albedo_scale, 0.0, 1.0).astype(np.float32)
+
+
+def _orthographic_sensor(mi, size: float, pixels: int):
+    """Camera looking along +z through the cube's local frame -- same
+    convention as raymarch/splat (established by snapshot_io's orientation
+    rotation): the cube already sits in the frame the caller wants viewed,
+    so the mitsuba camera just needs to look along +z at a fixed oblique
+    tilt-free view, same as the other two backends. mitsuba's orthographic
+    sensor spans exactly [-1,1] in local x/y before `to_world` (verified
+    empirically against this mitsuba build, not assumed from docs) -- scale
+    by `size/2` to cover the same physical box raymarch/splat render."""
+    half = size / 2.0
+    to_world = (mi.ScalarTransform4f.look_at(origin=[0, 0, -2.0 * half], target=[0, 0, 0], up=[0, 1, 0])
+               @ mi.ScalarTransform4f.scale([half, half, 1.0]))
+    return {
+        "type": "orthographic",
+        "to_world": to_world,
+        "film": {"type": "hdrfilm", "width": pixels, "height": pixels, "pixel_format": "rgb"},
+        "sampler": {"type": "independent"},
+    }
+
+
+def _add_sphere_lights(mi, scene_dict, prefix, pos, weight, radius, color, scale):
+    """Shared by `star_pos`/`particle_pos`: small emissive spheres at given
+    positions, radiance ~ weight (percentile-normalized with a floor so no
+    light vanishes entirely) x scale x color."""
+    pos = np.asarray(pos, dtype=float)
+    n = len(pos)
+    if n == 0:
+        return
+    if weight is None:
+        w = np.ones(n)
+    else:
+        weight = np.asarray(weight, dtype=float)
+        lo, hi = np.percentile(weight, [1, 99]) if n > 1 else (0.0, weight.max() or 1.0)
+        w = np.clip((weight - lo) / max(hi - lo, 1e-30), 0.05, 1.0)
+    for i in range(n):
+        scene_dict[f"{prefix}{i}"] = {
+            "type": "sphere", "center": pos[i].tolist(), "radius": radius,
+            "emitter": {"type": "area", "radiance": {"type": "rgb",
+                        "value": [scale * float(w[i]) * c for c in color]}},
+        }
+
+
+def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
+                   color_cube: Optional[np.ndarray] = None, pixels: int = 512, spp: int = 128,
+                   sigma_scale: float = 1.0, albedo_scale: float = 1.0, phase_g: float = 0.0,
+                   max_depth: int = 16,
+                   ambient_radiance: float = 1.0, ambient_color=(1.0, 1.0, 1.0),
+                   central_source_radiance: Optional[float] = None, central_source_pos=(0.0, 0.0, 0.0),
+                   central_source_radius: Optional[float] = None, central_source_color=(1.0, 0.9, 0.7),
+                   star_pos: Optional[np.ndarray] = None, star_luminosity: Optional[np.ndarray] = None,
+                   star_radius: Optional[float] = None, star_color=(1.0, 0.95, 0.8), star_scale: float = 5.0,
+                   particle_pos: Optional[np.ndarray] = None, particle_weight: Optional[np.ndarray] = None,
+                   particle_n: int = 200, particle_radius: Optional[float] = None,
+                   particle_color=(1.0, 0.8, 0.5), particle_scale: float = 2.0,
+                   rng: Optional[np.random.Generator] = None,
+                   variant: str = "llvm_ad_rgb", verbose: bool = True
+                   ) -> np.ndarray:
+    """Ray-trace `cube` (res^3, side `size`, camera looking along +z --
+    same convention as raymarch.render_volume) through mitsuba's `volpathmis`
+    integrator. Returns a (pixels, pixels, 3) float32 linear-radiance image
+    (NOT RGBA/pre-exposed -- feed through output.py's stretch_to_uint8 after
+    padding an alpha=1 channel, or tonemap directly).
+
+    Lighting and texture parameters are documented in this module's
+    docstring -- four composable light-source options (ambient, central
+    source, star sprites, particle-swarm) and two texture/"3D pop" knobs
+    (`phase_g`, `albedo_scale`) beyond the existing `sigma_scale`/`max_depth`.
+
+    `particle_pos`/`particle_weight`: full-resolution arrays (e.g. `pf.pos`,
+    `pf.mass` or `sum_rhd_bands(pf['PhotonEnergy'])`) -- this function
+    subsamples to `particle_n` lights itself (weighted by `particle_weight`,
+    without replacement) since embedding hundreds of thousands of point
+    lights is impractically slow; pass a `rng` for reproducible subsampling.
+    """
+    mi = _ensure_mitsuba(variant)
+    res = cube.shape[0]
+    half = size / 2.0
+
+    if verbose:
+        print(f"mitsuba: mapping cube (res={res}) -> (sigma_t, albedo) grids...")
+    sigma_t, albedo = cube_to_medium(cube, tf, size, color_cube=color_cube,
+                                     sigma_scale=sigma_scale, albedo_scale=albedo_scale)
+
+    vol_to_world = mi.ScalarTransform4f.translate([-half, -half, -half]) @ mi.ScalarTransform4f.scale([size, size, size])
+
+    phase = {"type": "isotropic"} if abs(phase_g) < 1e-6 else {"type": "hg", "g": phase_g}
+
+    scene_dict = {
+        "type": "scene",
+        "integrator": {"type": "volpathmis", "max_depth": max_depth},
+        "sensor": _orthographic_sensor(mi, size, pixels),
+        "medium1": {
+            "type": "heterogeneous",
+            "sigma_t": {"type": "gridvolume", "grid": mi.VolumeGrid(sigma_t[..., None]), "to_world": vol_to_world},
+            "albedo": {"type": "gridvolume", "grid": mi.VolumeGrid(albedo), "to_world": vol_to_world},
+            "phase": phase,
+        },
+        "shape1": {
+            "type": "cube",
+            "to_world": mi.ScalarTransform4f.scale([half, half, half]),
+            "bsdf": {"type": "null"},
+            "interior": {"type": "ref", "id": "medium1"},
+        },
+    }
+
+    if ambient_radiance > 0:
+        scene_dict["ambient"] = {"type": "constant",
+                                 "radiance": {"type": "rgb", "value": [ambient_radiance * c for c in ambient_color]}}
+
+    if central_source_radiance:
+        r = central_source_radius if central_source_radius is not None else 0.02 * size
+        scene_dict["central_source"] = {
+            "type": "sphere", "center": list(central_source_pos), "radius": r,
+            "emitter": {"type": "area", "radiance": {"type": "rgb",
+                        "value": [central_source_radiance * c for c in central_source_color]}},
+        }
+
+    if star_pos is not None and len(star_pos) > 0:
+        r = star_radius if star_radius is not None else 0.01 * size
+        _add_sphere_lights(mi, scene_dict, "star", star_pos, star_luminosity, r, star_color, star_scale)
+
+    if particle_pos is not None and len(particle_pos) > 0:
+        rng = rng or np.random.default_rng()
+        n_total = len(particle_pos)
+        n_pick = min(particle_n, n_total)
+        if particle_weight is not None:
+            w = np.clip(np.asarray(particle_weight, dtype=float), 0, None)
+            p = w / w.sum() if w.sum() > 0 else None
+        else:
+            p = None
+        idx = rng.choice(n_total, size=n_pick, replace=False, p=p)
+        r = particle_radius if particle_radius is not None else 0.006 * size
+        pw = None if particle_weight is None else np.asarray(particle_weight)[idx]
+        _add_sphere_lights(mi, scene_dict, "plight", np.asarray(particle_pos)[idx], pw, r,
+                           particle_color, particle_scale)
+        if verbose:
+            print(f"mitsuba: added {n_pick} particle-swarm lights (of {n_total} candidates)")
+
+    if verbose:
+        print(f"mitsuba: rendering {pixels}x{pixels} at spp={spp} (variant={variant})...")
+    scene = mi.load_dict(scene_dict)
+    image = mi.render(scene, spp=spp)
+    arr = np.array(image, dtype=np.float32)
+    if verbose:
+        print(f"mitsuba: done, radiance range [{arr.min():.4g}, {arr.max():.4g}]")
+    return arr

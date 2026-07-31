@@ -27,7 +27,7 @@ from . import cmaps
 from . import fieldlines as _fieldlines
 from . import sprites as _sprites
 
-_BACKENDS = ("raymarch", "splat")
+_BACKENDS = ("raymarch", "splat", "mitsuba")
 _LINE_STYLES = ("lines", "shells+lines")
 
 
@@ -124,6 +124,92 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
         image = render_volume(cube, tf, size=fov, pixels=pixels, supersample=supersample,
                                shading=shading, light_dir=light, ambient=ambient, ao=ao, fog=fog,
                                background=background, color_cube=color_cube, verbose=verbose)
+        scene = dict(pf=pf, cube=cube, color_cube=color_cube, tf=tf, fov=fov)
+
+    elif backend == "mitsuba":
+        if pixels is None:
+            pixels = 512
+
+        spp = tf_kwargs.pop("spp", 128)
+        sigma_scale = tf_kwargs.pop("sigma_scale", 1.0)
+        albedo_scale = tf_kwargs.pop("albedo_scale", 1.0)
+        phase_g = tf_kwargs.pop("phase_g", 0.0)
+        max_depth = tf_kwargs.pop("max_depth", 16)
+        ambient_radiance = tf_kwargs.pop("ambient_radiance", 1.0)
+        ambient_color = tf_kwargs.pop("ambient_color", (1.0, 1.0, 1.0))
+        mitsuba_variant = tf_kwargs.pop("mitsuba_variant", "llvm_ad_rgb")
+
+        # central bright source (design doc §5.9 mixing options, Phil 2026-07-31):
+        # physically motivated for an accreting-BH snapshot specifically.
+        central_source_radiance = tf_kwargs.pop("central_source_radiance", None)
+        central_source_pos = tf_kwargs.pop("central_source_pos", (0.0, 0.0, 0.0))
+        central_source_radius = tf_kwargs.pop("central_source_radius", None)
+        central_source_color = tf_kwargs.pop("central_source_color", (1.0, 0.9, 0.7))
+
+        # star/BH ptype sprites (design doc §5.9's original "stars as small
+        # emissive spheres") -- a whole ptype, no subsampling.
+        sprite_ptype = tf_kwargs.pop("sprite_ptype", None)
+        star_scale = tf_kwargs.pop("star_scale", 5.0)
+        star_color = tf_kwargs.pop("star_color", (1.0, 0.95, 0.8))
+        star_radius = tf_kwargs.pop("star_radius", None)
+
+        # gas-particle-swarm fake-emission lights (option 1, Phil 2026-07-31):
+        # weighted subsample of `field`'s own particles, weight from a named
+        # field -- 'Masses' (default) or e.g. 'PhotonEnergy' (summed across
+        # bands) on snapshots with an on-the-fly RHD solve.
+        particle_light_n = tf_kwargs.pop("particle_light_n", 0)
+        particle_weight_field = tf_kwargs.pop("particle_weight_field", "Masses")
+        particle_radius = tf_kwargs.pop("particle_radius", None)
+        particle_color = tf_kwargs.pop("particle_color", (1.0, 0.8, 0.5))
+        particle_scale = tf_kwargs.pop("particle_scale", 2.0)
+
+        cube = grid_field(pf, field, res=res, size=fov, center=(0, 0, 0), des_ngb=des_ngb, verbose=verbose)
+        color_cube = None
+        if color_field:
+            color_cube = grid_field(pf, color_field, res=res, size=fov, center=(0, 0, 0),
+                                     des_ngb=des_ngb, verbose=verbose)
+
+        tf = _build_tf(style, cube, color_cube, tf_cmap, color_cmap, vmin, vmax, color_vmin, color_vmax,
+                       low_pct, high_pct, color_low_pct, color_high_pct,
+                       weights=None, color_weights=None, extra=tf_kwargs)
+
+        star_pos = star_lum = None
+        if sprite_ptype is not None:
+            spf = load_particles(source, snum=snum, ptype=sprite_ptype, fields=[], center=center,
+                                 orientation=orientation, view_dir=view_dir, up=up,
+                                 rcut=(3 * fov if fov else None), verbose=verbose)
+            star_pos, star_lum = spf.pos, spf.mass
+
+        particle_pos = particle_weight = None
+        if particle_light_n > 0:
+            from .mitsuba_backend import sum_rhd_bands
+            if particle_weight_field == "Masses":
+                pw = pf.mass
+            elif particle_weight_field in pf:
+                pw = pf[particle_weight_field]
+            else:
+                # Not already loaded (only `field`/`color_field` were requested
+                # above) -- a small extra snapshot read for this one field,
+                # same ptype, only when the caller actually asks for a
+                # non-default weight (e.g. 'PhotonEnergy' on an RHD snapshot).
+                wpf = load_particles(source, snum=snum, ptype=ptype, fields=[particle_weight_field],
+                                     center=center, orientation=orientation, view_dir=view_dir, up=up,
+                                     rcut=(3 * fov if fov else None), verbose=False)
+                pw = wpf[particle_weight_field]
+            particle_pos, particle_weight = pf.pos, sum_rhd_bands(pw)
+
+        from .mitsuba_backend import render_mitsuba
+        rgb = render_mitsuba(cube, tf, size=fov, color_cube=color_cube, pixels=pixels, spp=spp,
+                             sigma_scale=sigma_scale, albedo_scale=albedo_scale, phase_g=phase_g,
+                             max_depth=max_depth, ambient_radiance=ambient_radiance, ambient_color=ambient_color,
+                             central_source_radiance=central_source_radiance, central_source_pos=central_source_pos,
+                             central_source_radius=central_source_radius, central_source_color=central_source_color,
+                             star_pos=star_pos, star_luminosity=star_lum, star_radius=star_radius,
+                             star_color=star_color, star_scale=star_scale,
+                             particle_pos=particle_pos, particle_weight=particle_weight, particle_n=particle_light_n,
+                             particle_radius=particle_radius, particle_color=particle_color,
+                             particle_scale=particle_scale, variant=mitsuba_variant, verbose=verbose)
+        image = np.concatenate([rgb, np.ones(rgb.shape[:2] + (1,), dtype=np.float32)], axis=-1)
         scene = dict(pf=pf, cube=cube, color_cube=color_cube, tf=tf, fov=fov)
 
     else:  # backend == "splat"
