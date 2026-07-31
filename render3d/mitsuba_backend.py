@@ -337,14 +337,32 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
 
     phase = {"type": "isotropic"} if abs(phase_g) < 1e-6 else {"type": "hg", "g": phase_g}
 
+    # mitsuba's gridvolume reads a numpy array with REVERSED spatial axis
+    # order relative to this project's (i,j,k)=(x,y,z) convention (established
+    # via reconstruct.py's meshgrid(indexing='ij') and used consistently by
+    # raymarch.py) -- i.e. array axis 0 is read as world Z, axis 2 as world X.
+    # Verified directly, not assumed: queried a gridvolume texture built from
+    # a distinctly-index-encoded test array at known world coordinates and
+    # confirmed the exact reversal. Every POINT-based light in this module
+    # (spheres, curves) places `center`/control points directly at raw (x,y,z)
+    # world coordinates with no such reversal, so without this transpose the
+    # volumetric medium renders with its axes silently permuted relative to
+    # every star/particle/field-line light and the camera-frame convention
+    # the rest of render3d shares -- found from a real, reproducible bug
+    # report (Phil, 2026-07-31): field lines and the gas backdrop appeared
+    # systematically misaligned/rotated relative to each other in mitsuba
+    # renders, despite both being built from the same rotated particle frame.
+    sigma_t_mi = np.ascontiguousarray(sigma_t[..., None].transpose(2, 1, 0, 3))
+    albedo_mi = np.ascontiguousarray(albedo.transpose(2, 1, 0, 3))
+
     scene_dict = {
         "type": "scene",
         "integrator": {"type": "volpathmis", "max_depth": max_depth},
         "sensor": _orthographic_sensor(mi, size, pixels),
         "medium1": {
             "type": "heterogeneous",
-            "sigma_t": {"type": "gridvolume", "grid": mi.VolumeGrid(sigma_t[..., None]), "to_world": vol_to_world},
-            "albedo": {"type": "gridvolume", "grid": mi.VolumeGrid(albedo), "to_world": vol_to_world},
+            "sigma_t": {"type": "gridvolume", "grid": mi.VolumeGrid(sigma_t_mi), "to_world": vol_to_world},
+            "albedo": {"type": "gridvolume", "grid": mi.VolumeGrid(albedo_mi), "to_world": vol_to_world},
             "phase": phase,
         },
         "shape1": {
