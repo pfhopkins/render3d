@@ -1,14 +1,109 @@
 """render_snapshot(): the one-call convenience wrapper (design doc §7).
 
-Wires together everything the individual modules can now do, past Phase 1's
-single-field/raymarch-only scope: backend='raymarch'|'splat', two-field
-rendering (color_field=, style='phase'), and volume-weighted TF calibration
-when the backend samples particle-level data (splat) rather than a uniform
-grid (raymarch) -- see transfer.py's auto_log_range docstring for why that
-distinction matters. Lines/shells-as-mesh/sprites/mitsuba stay Phase 3-5
-scope (design doc §8); this module's job is to keep pace with what
-gridding.py/raymarch.py/splat.py/transfer.py already support, not to add new
-backend capability itself.
+Wires together backend='raymarch'|'splat'|'mitsuba', two-field rendering
+(color_field=, style='phase'), volume-weighted TF calibration for
+particle-level backends (splat), field lines (style='lines'/'shells+lines'),
+and mitsuba's lighting/mesh-shell options. This module's job is to keep pace
+with what gridding.py/raymarch.py/splat.py/transfer.py/mitsuba_backend.py
+already support, not to add new backend capability itself.
+
+================================================================
+STARTING POINTS -- runnable one-liners, technically verified working
+================================================================
+These are technically-working parameter combinations, checked directly
+(regression suite + visual inspection that the intended structure is
+actually present, not an artifact) -- NOT a claim that any of them is the
+final "correct-looking" image for a given snapshot. Aesthetic tuning from
+here (which colormap, how bright, how many shells, how separated) is
+explicitly Phil's call, not something to keep iterating on via Claude --
+the parameters below are exactly the knobs to hand-tune yourself, in a
+plain Python REPL or script, no AI harness needed. Every TF-style-specific
+keyword (n_layers, width, alpha_scale, gamma, level_gamma, level_range,
+low_pct, high_pct, ...) is a real, independently tunable parameter -- see
+transfer.py's cloud()/shells()/two_field() docstrings for what each one
+does before guessing at values.
+
+1. Basic density render, any GIZMO-family snapshot, zero tuning::
+
+    from render3d import render_snapshot
+    render_snapshot("/path/to/snapshot.hdf5", field="Density", style="cloud",
+                     orientation="edgeon", fname="out.png")
+
+2. Nested translucent density shells (style='shells') -- as of 2026-08-01,
+   `low_pct`/`high_pct` default to (50.0, 99.995) and each layer's own
+   opacity scales with its density level (level_gamma=2.0) rather than one
+   flat opacity for every layer -- see transfer.py:shells()'s docstring for
+   the two wrong turns that led here before landing on this default. If the
+   render still doesn't separate into distinct shells the way you want
+   (e.g. reads as one solid blob instead of a few well-separated colored
+   layers), the knobs to hand-tune are `n_layers` (more/fewer shells),
+   `width` (how narrow/sharp each shell boundary is -- smaller is crisper),
+   and `level_gamma`/`level_range` (how steeply opacity ramps with density,
+   and what fraction of [vmin,vmax] the layers span). Example, forgedinfire
+   at a disk-scale FOV::
+
+    render_snapshot(SNAP, field="Density", style="shells", orientation="faceon",
+                     fov=5000.0, res=256, pixels=512,
+                     fname="shells.png")
+    # to tune: add n_layers=8, width=0.01, level_gamma=1.0, etc. and re-run --
+    # cheap once the cube is cached (repeat calls with the same
+    # snapshot/field/fov/res/center/orientation hit the disk cube cache).
+
+3. Idealized test-problem snapshots (sedov, sbcluster, ...) -- these often
+   have a large near-uniform AMBIENT background filling most of the box
+   (verified directly on sedov: density is flat to <0.01 dex from the 30th
+   to 95th percentile -- that's the real unshocked medium, not noise), so
+   the SAME percentile that works for a turbulent zoom snapshot can land
+   right in that flat plateau and trace numerical noise instead of real
+   structure. Check the field's own percentile ladder first (see
+   transfer.py's `auto_log_range`) rather than assuming a default::
+
+    render_snapshot(SEDOV, field="Density", style="shells", orientation=(30,45,0),
+                     fov=6.0, res=192, pixels=512,
+                     fname="sedov_shells.png")
+    # if fov is comparable to the snapshot's own bounded extent from an
+    # oblique angle, watch for gridding.py's corner-extrapolation warning
+    # (fixed 2026-08-01 via reconstruct.py's vacuum cutoff, but shrinking
+    # fov or using an axis-aligned orientation is the other way to avoid it).
+
+4. Mitsuba, a genuinely lit (not self-emissive) scattering medium plus a
+   real light source -- Phil's own prior-session note called the central
+   emissive-source look "the most visually successful option tried" among
+   several lighting choices; starting point to tune from::
+
+    render_snapshot(SNAP, field="Density", style="cloud", backend="mitsuba",
+                     orientation="faceon", fov=5000.0, res=128, pixels=512,
+                     central_source_radiance=50.0, spp=64,
+                     fname="mitsuba_central_source.png")
+    # other lighting options: directional_irradiance=, particle_light_n=
+    # (embed a weighted subsample of gas particles as small lights),
+    # envmap_path= (HDRI backdrop) -- see mitsuba_backend.py. Texture knobs:
+    # phase_g= (forward-scattering anisotropy), albedo_scale=, max_depth=.
+
+5. Real solid/translucent isosurface mesh (mitsuba only -- genuinely
+   different from style='shells', which is a TF trick, not geometry; see
+   shells.py's module docstring)::
+
+    render_snapshot(SNAP, field="Density", backend="mitsuba", style="cloud",
+                     orientation="faceon", fov=5000.0, res=128, pixels=512,
+                     mesh_shell_field=True, mesh_shell_level_pct=95.0,
+                     mesh_shell_opacity=0.5, sigma_scale=0.05,
+                     directional_irradiance=3.0, spp=48,
+                     fname="mesh_shell.png")
+    # mesh_shell_n_layers>1 + mesh_shell_level_pcts=(60,80,95) gives nested
+    # shells instead of one surface. sigma_scale<1 suppresses the
+    # volumetric backdrop so the mesh itself is the dominant subject.
+
+6. Field lines (vector field, e.g. MagneticField), traced and voxelized
+   over a faint density backdrop::
+
+    render_snapshot(SNAP, field="MagneticField", style="lines", orientation="edgeon",
+                     fov=5000.0, res=192, pixels=512,
+                     fname="lines.png")
+    # n_lines=, radius_cells=, seed=('density_weighted'|'disk'|'sphere') are
+    # the tuning knobs (fieldlines.py) -- defaults were tuned for one
+    # snapshot's res/scale and may need adjusting for another.
+================================================================
 """
 from __future__ import annotations
 
