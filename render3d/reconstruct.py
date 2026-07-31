@@ -83,7 +83,8 @@ DEFAULT_CHUNK = 2_000_000  # target points per tree-query batch; bounds scipy cK
 
 
 @njit(parallel=True, fastmath=True, cache=True)
-def _weighted_reconstruct_core(target_points, pos, f, grad_f, neighbor_idx, neighbor_dist, des_ngb):
+def _weighted_reconstruct_core(target_points, pos, f, grad_f, neighbor_idx, neighbor_dist, des_ngb,
+                                hsml_particles, vacuum_ratio, use_log):
     """Fused per-point kernel: h(x) bisection (HsmlIter's exact algorithm,
     inlined) + partition-of-unity weights + gradient-extrapolated blend, all
     in one @njit(parallel=True) pass with no large intermediate arrays --
@@ -219,16 +220,54 @@ def _weighted_reconstruct_core(target_points, pos, f, grad_f, neighbor_idx, neig
             w_local[n_in] = w
             n_in += 1
 
-        qsum = 0.0
-        for jj in range(n_in):
-            q_a = qa_local[jj]
-            if q_a < f_min:
-                q_a = f_min
-            elif q_a > f_max:
-                q_a = f_max
-            qsum += w_local[jj] * q_a
+        # Vacuum cutoff, PERMANENT FIX [2026-08-01, root-causing Phil's
+        # "huge triangle artifacts" report on sedov/sbcluster]: h(x)'s
+        # bisection (above) has no concept of "outside the simulated
+        # domain" -- it just keeps widening the search radius until it
+        # finds `des_ngb` effective neighbors, no matter how far away they
+        # are. For a query point genuinely beyond the real particle
+        # distribution (e.g. a render-cube corner at an oblique viewing
+        # angle, which can reach past the data's actual extent -- see
+        # gridding.py's warning), this means real-looking-but-wrong density
+        # gets extrapolated from whatever boundary particles happen to be
+        # nearest, and since the true domain edge is axis-aligned while an
+        # oblique camera is not, that produces a sharp straight artifact.
+        # Fix: compare h(x) to the SAME quantity computed at the nearest
+        # real neighbor's own position (Meshoid.SmoothingLength(), the
+        # identical HsmlIter solver, so this is apples-to-apples). Inside
+        # real structure, h(x) converges close to nearby particles' own
+        # h_i (same effective-neighbor-count target). Only when a query
+        # point has to reach far past what the nearest real particle itself
+        # needed does h(x)/h_i blow up -- exactly the "there's nothing
+        # here, I had to search way past the domain edge" signature. Points
+        # flagged this way are treated as true vacuum: output is set to a
+        # floor (log space: nearby-neighbor f_min minus 20 dex, i.e. utterly
+        # negligible under any TF range without needing a hardcoded global
+        # sentinel; linear space: clamped to f_min, since there's no
+        # generic "far below" for a field that may be signed) rather than
+        # blended/extrapolated. `vacuum_ratio` default 5.0 chosen
+        # conservatively: real sparse-but-genuine structure (disk outskirts,
+        # diffuse envelopes) has h(x) tracking local h_i smoothly by
+        # construction (both solve for the same effective neighbor count),
+        # so this should not false-positive on real low-density regions --
+        # only on genuine gaps many multiples wider than the local
+        # resolution scale.
+        h_ref = hsml_particles[neighbor_idx[t, 0]]
+        is_vacuum = h_ref > 0.0 and h > vacuum_ratio * h_ref
 
-        out[t] = qsum / wsum if wsum > 0.0 else f[neighbor_idx[t, 0]]
+        if is_vacuum:
+            out[t] = (f_min - 20.0) if use_log else f_min
+        else:
+            qsum = 0.0
+            for jj in range(n_in):
+                q_a = qa_local[jj]
+                if q_a < f_min:
+                    q_a = f_min
+                elif q_a > f_max:
+                    q_a = f_max
+                qsum += w_local[jj] * q_a
+
+            out[t] = qsum / wsum if wsum > 0.0 else f[neighbor_idx[t, 0]]
 
     return out
 
@@ -236,7 +275,9 @@ def _weighted_reconstruct_core(target_points, pos, f, grad_f, neighbor_idx, neig
 def weighted_reconstruct(M: Meshoid, f: np.ndarray, target_points: np.ndarray,
                          des_ngb: int = 32, k_query: Optional[int] = None,
                          chunk_size: int = DEFAULT_CHUNK, log_space: Optional[bool] = None,
-                         grad_f: Optional[np.ndarray] = None) -> np.ndarray:
+                         grad_f: Optional[np.ndarray] = None,
+                         vacuum_ratio: Optional[float] = 5.0,
+                         hsml_particles: Optional[np.ndarray] = None) -> np.ndarray:
     """Evaluate the design-doc-§1b partition-of-unity weighted reconstruction
     of `f` (defined at M's particle positions) at `target_points`.
 
@@ -252,6 +293,20 @@ def weighted_reconstruct(M: Meshoid, f: np.ndarray, target_points: np.ndarray,
     high dynamic range; see design doc §1a/§1b. Reconstructing in linear
     space put 7.4% of grid cells negative on the forgedinfire test snapshot.
 
+    vacuum_ratio: geometric vacuum cutoff (see _weighted_reconstruct_core's
+    inline docstring for the full mechanism/rationale) -- compares each query
+    point's own h(x) to the nearest real particle's own smoothing length
+    (Meshoid.SmoothingLength(), same solver); points where h(x) blows up past
+    `vacuum_ratio` times that reference are treated as true vacuum rather
+    than extrapolated. Set to None to disable (restores the pre-2026-08-01
+    unconditional-extrapolation behavior) if this ever needs to be ruled out
+    as a cause of some OTHER artifact.
+
+    hsml_particles: precomputed Meshoid.SmoothingLength() array, (N,) aligned
+    with M.pos -- pass this through if you already have it (e.g. gridding.py
+    calling this repeatedly for multiple fields on the same M) to avoid
+    recomputing; computed internally via M.SmoothingLength() if not given.
+
     The scipy cKDTree query (already fast, parallelized via `workers=`) is
     still batched in chunks of `chunk_size` to bound its own memory; the
     numba core processes each chunk's points in parallel with no per-point
@@ -266,6 +321,14 @@ def weighted_reconstruct(M: Meshoid, f: np.ndarray, target_points: np.ndarray,
     if grad_f is None:
         grad_f = M.D(f_work, order=1)  # (N, 3), all-neighbors-within-kernel least-squares gradient
 
+    if vacuum_ratio is None:
+        vacuum_ratio_val = np.inf  # never triggers -- effectively disables the cutoff
+    else:
+        vacuum_ratio_val = float(vacuum_ratio)
+    if hsml_particles is None:
+        hsml_particles = M.SmoothingLength()
+    hsml_particles = np.ascontiguousarray(hsml_particles, dtype=np.float64)
+
     pos = np.ascontiguousarray(M.pos, dtype=np.float64)
     f_work = np.ascontiguousarray(f_work, dtype=np.float64)
     grad_f = np.ascontiguousarray(grad_f, dtype=np.float64)
@@ -277,7 +340,8 @@ def weighted_reconstruct(M: Meshoid, f: np.ndarray, target_points: np.ndarray,
         stop = min(start + chunk_size, n_target)
         pts = np.ascontiguousarray(target_points[start:stop], dtype=np.float64)
         dists, idx = M.tree.query(pts, k=k_query, workers=M.n_jobs)
-        out[start:stop] = _weighted_reconstruct_core(pts, pos, f_work, grad_f, idx, dists, des_ngb)
+        out[start:stop] = _weighted_reconstruct_core(pts, pos, f_work, grad_f, idx, dists, des_ngb,
+                                                       hsml_particles, vacuum_ratio_val, use_log)
 
     return 10.0 ** out if use_log else out
 
@@ -285,14 +349,20 @@ def weighted_reconstruct(M: Meshoid, f: np.ndarray, target_points: np.ndarray,
 def weighted_reconstruct_to_grid(M: Meshoid, f: np.ndarray, size: float, center=(0.0, 0.0, 0.0),
                                   res: int = 384, des_ngb: int = 32, k_query: Optional[int] = None,
                                   chunk_size: int = DEFAULT_CHUNK,
-                                  log_space: Optional[bool] = None) -> np.ndarray:
+                                  log_space: Optional[bool] = None,
+                                  vacuum_ratio: Optional[float] = 5.0,
+                                  hsml_particles: Optional[np.ndarray] = None) -> np.ndarray:
     """weighted_reconstruct evaluated on a regular res^3 grid of cell centers,
-    mirroring Meshoid.InterpToGrid's grid convention."""
+    mirroring Meshoid.InterpToGrid's grid convention. vacuum_ratio/
+    hsml_particles: see weighted_reconstruct's docstring -- the domain-edge
+    vacuum cutoff (2026-08-01) that fixes the "huge triangle" out-of-domain
+    extrapolation artifact for grid corners beyond the real particle extent."""
     center = np.asarray(center, dtype=float)
     x = np.linspace(-size / 2, size / 2, res + 1)
     x = (x[1:] + x[:-1]) / 2
     X, Y, Z = np.meshgrid(x, x, x, indexing="ij")
     target_points = np.c_[X.ravel(), Y.ravel(), Z.ravel()] + center
     flat = weighted_reconstruct(M, f, target_points, des_ngb=des_ngb, k_query=k_query,
-                                chunk_size=chunk_size, log_space=log_space)
+                                chunk_size=chunk_size, log_space=log_space,
+                                vacuum_ratio=vacuum_ratio, hsml_particles=hsml_particles)
     return flat.reshape(res, res, res)

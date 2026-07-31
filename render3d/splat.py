@@ -173,9 +173,21 @@ def render_splat(pf: ParticleField, field: str, tf: TransferFunction, size: floa
     """
     boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
     M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
-    if M.boxsize is None:
-        M.boxsize = -1.0
-
+    # The `if M.boxsize is None: M.boxsize = -1.0` sentinel patch that used to
+    # be here is deliberately removed -- **real bug, found + fixed 2026-07-31**
+    # (see api.py's/fieldlines.py's identical fix + the shared root-cause
+    # note in gridding.py's _fix_boxsize docstring). This function only ever
+    # calls M.density and reconstruct.weighted_reconstruct (M.tree/M.pos/
+    # M.D()), never meshoid's own boxsize-dependent numba kernels
+    # (InterpToGrid/DepositToGrid), so the sentinel was both unnecessary AND
+    # actively harmful here: it ran BEFORE the very next line's `M.density`
+    # first builds the tree, so it corrupted `scipy.spatial.cKDTree(pos,
+    # boxsize=-1.0)` -- -1.0 is not a valid scipy periodicity spec -- for
+    # every subsequent M.tree.query() in weighted_reconstruct below. Same
+    # bug pattern independently duplicated in 4 places across this codebase
+    # (gridding.py's now-fixed 'mls' ordering, api.py's splat branch,
+    # api.py's _render_lines, fieldlines.py's integrate_lines, and this
+    # inlined copy) -- all four fixed together this session.
     f = M.density if field == "Density" else pf[field]
 
     half = size / 2.0

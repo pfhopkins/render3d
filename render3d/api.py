@@ -239,7 +239,7 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
         return _render_lines(source, snum, field, ptype, style, center, orientation, view_dir, up,
                              fov, pixels, res, supersample, backend, cmap, des_ngb,
                              vmin, vmax, low_pct, high_pct, shading, ambient, ao, fog, light, background,
-                             fname, scalebar, panel_label, return_scene, verbose, tf_kwargs)
+                             periodic, fname, scalebar, panel_label, return_scene, verbose, tf_kwargs)
 
     fields = [field] + ([color_field] if color_field else [])
     pf = load_particles(source, snum=snum, ptype=ptype, fields=fields, center=center,
@@ -323,8 +323,22 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
 
         boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
         M = Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
-        _fix_boxsize(M)
-
+        # _fix_boxsize(M) deliberately NOT called here [real bug found + fixed
+        # 2026-07-31, chasing a catastrophic (tens-of-minutes, not just slow)
+        # field-lines hang on the "core" snapshot -- see fieldlines.py's
+        # integrate_lines and gridding.py's _fix_boxsize docstring for the
+        # full mechanism]: this splat path only ever calls M.density and
+        # reconstruct.weighted_reconstruct (M.tree/M.pos/M.D()), never
+        # meshoid's own boxsize-dependent numba kernels (InterpToGrid/
+        # DepositToGrid) -- exactly the same "wrecon never needs the -1.0
+        # sentinel" reasoning gridding.grid_field's 'wrecon' branch already
+        # documents. Calling _fix_boxsize(M) here (as this line used to)
+        # set M.boxsize=-1.0 BEFORE the tree was built (the next real
+        # M.density access, a few lines below), which corrupts
+        # scipy.spatial.cKDTree(pos, boxsize=-1.0) for every subsequent
+        # M.tree.query() -- -1.0 is a meshoid-internal-numba-kernel-only
+        # sentinel, not a valid scipy periodicity spec.
+        #
         # TF must be calibrated on the SAME quantity that gets reconstructed
         # and sampled (splat.py's "TF/field calibration mismatch" note) and,
         # since this is particle-level data rather than a uniform grid, with
@@ -375,7 +389,7 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
 def _render_lines(source, snum, field, ptype, style, center, orientation, view_dir, up,
                   fov, pixels, res, supersample, backend, cmap, des_ngb,
                   vmin, vmax, low_pct, high_pct, shading, ambient, ao, fog, light, background,
-                  fname, scalebar, panel_label, return_scene, verbose, tf_kwargs):
+                  periodic, fname, scalebar, panel_label, return_scene, verbose, tf_kwargs):
     """style='lines' / 'shells+lines' (design doc §7 table): `field` is a
     VECTOR field name (e.g. 'MagneticField'), traced as streamlines and
     voxelized into an emission cube (fieldlines.py) composited alongside a
@@ -388,6 +402,25 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
     which the splat backend has no equivalent of (design doc §4.1's
     "occlusion mutually correct" compositing is specifically a raymarch-cube
     property).
+
+    `periodic=None` [now threaded through, 2026-07-31 -- real bug fix, hit
+    directly this session]: previously `_render_lines` never accepted or
+    forwarded a `periodic=` override at all (only `render_snapshot`'s main
+    branch did), even though its docstring already flagged this as a known
+    gap ("Not yet threaded through _render_lines's load_particles calls").
+    Hit for real on the `core` snapshot (`style='lines'`, `field=
+    'MagneticField'`): `core`'s periodicity heuristic fires True (it's a
+    genuinely periodic collapse-test box), so `_render_lines` built its
+    `Meshoid` with `boxsize=0.15` while `pf.pos` was recentered into
+    `[-fov*rcut_factor/2, +fov*rcut_factor/2)` (not `[0, boxsize)`, which is
+    what scipy's periodic `cKDTree` requires) -- `weighted_reconstruct_to_grid`
+    raised `ValueError: Negative input data are outside of the periodic
+    box.` immediately on the first vector-component grid. Same root cause
+    and same fix as `render_snapshot`'s main branch's own `periodic=`
+    passthrough (see its docstring): for any FOV-limited local zoom, forcing
+    `periodic=False` is correct regardless of whether the box is genuinely
+    periodic, since render3d's own recentering convention is incompatible
+    with scipy's periodic-KDTree convention either way.
 
     tf_kwargs recognized here (popped, not forwarded further):
     backdrop_field (str, 'lines' only, default 'Density'), backdrop_alpha_scale
@@ -447,15 +480,25 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
 
     load_fields = [field, backdrop_field] if style == "lines" else [field, f"{field}.mag"]
     pf = load_particles(source, snum=snum, ptype=ptype, fields=load_fields, center=center,
-                         orientation=orientation, view_dir=view_dir, up=up,
+                         orientation=orientation, view_dir=view_dir, up=up, periodic=periodic,
                          rcut=(3 * fov if fov else None), verbose=verbose)
     if fov is None:
         fov = _auto_fov(pf)
 
     boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
     M = Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
-    _fix_boxsize(M)
-
+    # _fix_boxsize(M) deliberately NOT called here -- see the identical note
+    # in render_snapshot's splat branch above, and gridding.py's/fieldlines.py's
+    # _fix_boxsize docstrings for the full mechanism. This `M` is only ever
+    # used by fieldlines.py's grid_vector_field (weighted_reconstruct_to_grid,
+    # never meshoid's boxsize-dependent kernels), so setting M.boxsize=-1.0
+    # here served no purpose and, worse, corrupted the KDTree the first time
+    # M.tree/M.density was touched downstream (before this fix, this was THE
+    # root cause of a real, reproduced catastrophic hang -- tens of minutes,
+    # not just "slow" -- rendering style='lines' on the "core" snapshot,
+    # 2026-07-31; isolated by profiling identical load_particles/Meshoid/
+    # M.density/M.D/weighted_reconstruct_to_grid calls in isolation, all of
+    # which completed in under 2s each with _fix_boxsize never called).
     if backend == "raymarch":
         emission_rgb, emission_sigma = _fieldlines.render_fieldlines(
             pf, field, size=fov, res=res, des_ngb=des_ngb, meshoid_instance=M, verbose=verbose, **line_kwargs)

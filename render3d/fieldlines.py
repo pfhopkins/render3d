@@ -338,11 +338,29 @@ def integrate_lines(pf: ParticleField, field: str, size: float, res: int = 192,
     mitsuba_backend.py's curve/sphere-chain rendering (mitsuba backend) --
     factored out so both backends integrate the SAME streamlines rather than
     each re-implementing seeding/integration."""
-    from .gridding import _fix_boxsize
     boxsize = pf.meta.get("boxsize") if pf.meta.get("periodic") else None
     M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
-    _fix_boxsize(M)
-
+    # _fix_boxsize(M) deliberately NOT called here -- **real bug found + fixed
+    # 2026-07-31**, the actual root cause of a catastrophic (tens-of-minutes)
+    # hang rendering style='lines' on the "core" snapshot, previously
+    # mis-attributed to res=512 being merely "slow". grid_vector_field below
+    # only ever calls weighted_reconstruct_to_grid (M.tree/M.pos/M.D()),
+    # never meshoid's own boxsize-dependent numba kernels (InterpToGrid/
+    # DepositToGrid) -- exactly gridding.grid_field's already-documented
+    # "wrecon never needs the -1.0 sentinel" reasoning, which this function
+    # had NOT been updated to match. The old `_fix_boxsize(M)` call here ran
+    # BEFORE the tree was ever built (grid_vector_field's first
+    # weighted_reconstruct_to_grid call is what triggers Meshoid's lazy
+    # TreeUpdate), so it set M.boxsize=-1.0 -- a meshoid-internal-numba-
+    # kernel-only sentinel, NOT scipy's own non-periodic sentinel
+    # (boxsize=None) -- straight into `scipy.spatial.cKDTree(pos,
+    # boxsize=-1.0)`, corrupting every subsequent M.tree.query() call.
+    # Isolated by profiling: load_particles/Meshoid-init/M.density (tree
+    # build)/M.D (gradient)/weighted_reconstruct_to_grid all completed in
+    # under 2s each when called directly WITHOUT this premature
+    # _fix_boxsize call, on the exact same "core" snapshot/fov that hung
+    # for 70+ CPU-minutes through the real render_snapshot(style='lines')
+    # path before this fix.
     Vx, Vy, Vz, Vmag = grid_vector_field(pf, M, field, res=res, size=size, des_ngb=des_ngb, verbose=verbose)
 
     # Only wrap streamlines at the cube edge if that edge IS the periodic

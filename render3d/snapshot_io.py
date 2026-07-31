@@ -215,17 +215,44 @@ def _derive_unit_label(unit_length_cgs: float, cosmological: bool, units_to_phys
        UnitLength_In_CGS rather than the more common convention of a
        fixed, h-independent UnitLength_in_cm with h handled purely via the
        separate ascale*hinv array correction already applied to Coordinates
-       -- see load_particles/`_HUBBLE_LENGTH`). Labeled 'ckpc/h'-style
-       regardless of `units_to_physical` in this branch specifically,
-       since detecting this pattern at all is itself evidence the sim's own
-       convention is the comoving-per-h one Phil described ("FIRE... units
-       are comoving kiloparsec/h") -- **this is a labeling-only fix; it does
-       NOT change any numeric conversion in load_particles, and does not
-       resolve whether that pre-existing ascale*hinv correction is single-
-       or double-counising in the h/kpc part of the header for a snapshot
-       like this one, which would be a separate, unverified concern (see
-       HANDOFF.md) requiring cross-checking against gizmopy's own reference
-       behavior before touching any array-value math**.
+       -- see load_particles/`_HUBBLE_LENGTH`).
+
+       **Labeling fix, 2026-07-31 (this session), superseding the prior
+       "always 'ckpc/h' regardless of units_to_physical" behavior**: that
+       was actually self-inconsistent with branch 1 immediately above, which
+       DOES switch its label based on whether the ascale*hinv correction was
+       applied. Branch 2 must do the same: when `units_to_physical=True`,
+       `load_particles`/`SnapshotReader._convert_units` HAS already
+       multiplied the raw (native kpc/h-valued, per this branch's own match)
+       Coordinates array by `ascale*hinv` -- so labeling the result
+       'ckpc/h' would describe the *raw*, uncorrected quantity, not the
+       actual numbers the caller has in hand. Verified this is exactly
+       gizmopy's own `load_from_snapshot` reference behavior too (this
+       session cross-checked byte-for-byte: `SnapshotReader.read('Coordinates',0)`
+       vs `gizmopy.load_from_snapshot.load_from_snapshot('Coordinates',0,...)`
+       on fire_m11i's real file -- max abs diff 0.0), so render3d is not
+       diverging from ground truth here, just correcting its own label logic
+       to match what its own numeric pipeline actually does.
+
+       **Still explicitly unresolved (do not read the corrected label as a
+       resolution of this)**: whether that a/h correction is *itself*
+       physically appropriate for a snapshot whose own `UnitLength_In_CGS`
+       already bakes in `1/h` is a genuine ambiguity this session could not
+       settle -- gizmopy's `load_from_snapshot` applies `ascale*hinv`
+       *unconditionally* to the raw stored numbers, with NO branch on
+       `UnitLength_In_CGS`'s value at all (confirmed by reading its source,
+       `visualization`-adjacent `gizmopy/load_from_snapshot.py` lines
+       ~213-227) -- so render3d matching that behavior exactly is the
+       correct "port, don't re-derive" outcome, but it means BOTH gizmopy
+       and render3d would apply the same correction to this same file,
+       and if this run's own `1/h`-baked `UnitLength_In_CGS` means the
+       correction is already accounted for in the unit's own definition,
+       BOTH tools would be double-correcting by one extra factor of `1/h`
+       (~47% for this snapshot's h=0.68) -- unverifiable without an
+       independent physical cross-check (e.g. a known physical scale for
+       this m11i run) this session does not have. The `[h?]` suffix below
+       flags this honestly in the label rather than asserting either
+       'kpc' or 'kpc/h' with unwarranted confidence.
 
     Falls back to 'code units' (not a wrong guess) if neither matches within
     tolerance."""
@@ -238,7 +265,13 @@ def _derive_unit_label(unit_length_cgs: float, cosmological: bool, units_to_phys
     if hubble and hubble > 0:
         name_h, dist_h = _nearest_unit(unit_length_cgs * hubble)
         if dist_h <= 0.01:
-            return f"c{name_h}/h" if cosmological else name_h
+            if cosmological and not units_to_physical:
+                return f"c{name_h}/h"
+            # units_to_physical=True: ascale*hinv has already been applied
+            # to the raw (native name_h/h-valued) numbers -- label as the
+            # physical unit name, but flag the unresolved double-h-count
+            # ambiguity explicitly rather than asserting a clean 'kpc'.
+            return f"{name_h} [h?]"
 
     return "code units"
 

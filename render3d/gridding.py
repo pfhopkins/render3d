@@ -152,6 +152,51 @@ def grid_field(pf: ParticleField, field: str, res: int = 384, size: Optional[flo
     if size is None:
         size = 2.0 * np.percentile(np.max(np.abs(pf.pos - np.asarray(center)), axis=1), 90)
 
+    if verbose:
+        # Real bug found + root-caused 2026-07-31 (Phil: "obvious 0th-order
+        # huge triangle artifacts in sbcluster and sedov, no physical
+        # structure at all"), NOT a resolution/tuning issue (reproduced
+        # identically at res=128 and res=512): a render cube of side `size`
+        # viewed from an OBLIQUE (non-axis-aligned) orientation has corners
+        # at distance size/2 * sqrt(3) from its center -- e.g. sedov's
+        # fov=6 (== its own BoxSize) render cube reaches r=5.196 at its
+        # corners, but sedov's own particles only extend to r=5.17 (99.9th
+        # pct r=4.89) -- so a real, non-negligible fraction of the cube's
+        # CORNER volume lies entirely outside the simulated domain (true
+        # vacuum, zero particles anywhere nearby). weighted_reconstruct has
+        # no notion of "outside the domain" -- design doc §1a's "there is no
+        # such thing as a point in space with no particle" is correct for a
+        # genuine continuous fluid interior, but not for a query point
+        # beyond an idealized test problem's actual bounded extent: the
+        # partition-of-unity blend just keeps querying the k_query nearest
+        # particles regardless of how far away they are and extrapolates
+        # from them anyway, so every corner query returns SOME (wrong,
+        # over-extended) density from the nearest real boundary particles.
+        # Since the true cutoff (the box's Cartesian faces) is axis-aligned
+        # but the camera is rotated (e.g. the design doc's oblique-view
+        # test-problem default (30,45,0)), that sharp domain-edge cutoff
+        # projects as a straight diagonal line -- exactly the "huge
+        # triangle" artifact. Confirmed directly: re-rendering sedov at
+        # fov=3 (well inside the box, corner distance sqrt(3)*1.5=2.6 <<
+        # the box's own half-width of 3) makes the triangle vanish entirely
+        # (tests/gallery/diag_sedov_fov3_res128.png vs
+        # diag_sedov_fov6_res128.png). This is a real, general risk for ANY
+        # snapshot rendered at a FOV comparable to its own bounded extent
+        # from an oblique angle, not sedov/sbcluster-specific -- flagged
+        # here as a verbose warning (not silently auto-shrinking the FOV,
+        # which the caller may have chosen deliberately) so it's caught
+        # early rather than mistaken for lost physical structure.
+        corner_r = size / 2.0 * np.sqrt(3.0)
+        data_r = float(np.percentile(np.max(np.abs(pf.pos - np.asarray(center)), axis=1), 99.5))
+        if corner_r > 1.05 * data_r:
+            print(f"gridding: WARNING -- render cube corner distance ({corner_r:.4g}) exceeds "
+                  f"the loaded particles' own 99.5th-pct extent ({data_r:.4g}) for field='{field}'. "
+                  "An oblique/rotated view with fov comparable to the snapshot's own bounded size "
+                  "will extrapolate real-looking but WRONG density into the cube's corners (no "
+                  "particles there at all), which projects as a sharp straight-edged "
+                  "triangle/wedge artifact, not real structure -- shrink fov or use an "
+                  "axis-aligned orientation if this shows up in the render.")
+
     cache_dir = cache_dir or DEFAULT_CACHE_DIR
     key = None
     if cache:
