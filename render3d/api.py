@@ -157,7 +157,7 @@ def _load_mitsuba_star_and_particle_lights(source, snum, ptype, center, orientat
 
 def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, style="cloud",
                      center="auto", orientation="edgeon", view_dir=None, up=None,
-                     fov=None, pixels=None, res=384, supersample=2, n_steps=256,
+                     fov=None, pixels=None, res=512, supersample=2, n_steps=256,
                      backend="raymarch", cmap=None, color_cmap="RdYlBu_r",
                      vmin=None, vmax=None, color_vmin=None, color_vmax=None,
                      low_pct=None, high_pct=None, color_low_pct=None, color_high_pct=None,
@@ -171,6 +171,41 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
     inherit raymarch's default here). `**tf_kwargs` forwards to the TF
     builder for style-specific knobs (alpha_scale/gamma for 'cloud'/'phase',
     n_layers/width for 'shells') -- see transfer.py.
+
+    `res=512` [changed 2026-07-31 from 384, real bug/deficiency found chasing
+    Phil's "much more real substructure evident in the snapshot than in your
+    renders" + "even higher-res forgedinfire looks basically the same as
+    lowres" complaints]: the gridded cube's own resolution, not pixel count,
+    is what caps how much spatial detail a raymarch render can show -- no
+    amount of `pixels=`/`supersample=` can recover structure finer than one
+    cube cell, since the march only ever trilinear-interpolates the cube.
+    Measured directly on forgedinfire: at the fov=5000 AU used throughout
+    prior sessions' galleries, cell size at res=256 (the value every
+    prior-session test script actually used via render_helpers.render_pair's
+    own separate res=256 default, even lower than this function's old
+    res=384) is 19.5 AU, vs. the MEDIAN particle's own smoothing length of
+    7.1 AU (primary snapshot) / 1.4 AU (forgedinfire_midres, ~10x more
+    particles) -- i.e. the grid was coarser than the typical particle's own
+    native resolution by 3-14x, and coarser than the best-resolved (p10) gas
+    by 100-300x. Confirmed empirically, not just from the hsml numbers: at
+    matched fov=5000 AU, res=256 forgedinfire_midres renders as a smooth
+    blobby spiral (visually barely different from the lower-particle-count
+    forgedinfire_lowres at the same res -- exactly Phil's complaint), while
+    res=512 (this new default) resolves fine braided/filamentary sub-
+    structure in the same region that was completely invisible at res=256 --
+    real structure the reconstruction had already correctly computed but the
+    coarse output cube was discarding before it ever reached the transfer
+    function. res=512 matches the design doc §5.2 cap (itself never actually
+    used by any prior session's own test scripts) and costs ~170-210s per
+    field per orientation on the ~1-10M particle test snapshots at this FOV
+    -- a real cost, but the structure-recovery is large and directly
+    falsifiable (see HANDOFF.md's item-2 session-6 entry for the side-by-side
+    images). Even res=512 is still coarser than the median particle's hsml on
+    forgedinfire_midres by ~7x -- there is real headroom for an even higher
+    default or an adaptive/nested-cube scheme (design doc §5.2 mitigation
+    (c), still spec-only) if cost allows; not pushed further past 512 this
+    session given the existing 512^3 cap and per-render cost already
+    measured.
 
     `periodic=None` (default: snapshot_io's heuristic; True/False overrides
     it) -- **real gap found and fixed 2026-07-31**: design doc §5.1 requires
@@ -314,14 +349,21 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
         scene = dict(pf=pf, meshoid=M, tf=tf, fov=fov)
 
     if fname:
+        # real bug fix, 2026-07-31 [Phil: "dont assume everything has AU
+        # units, they dont"]: unit comes from THIS snapshot's own header
+        # (pf.meta['unit_label'], derived in snapshot_io._derive_unit_label
+        # from UnitLength_In_CGS/cosmological/HubbleParam), not a hardcoded
+        # "AU" -- was wrong for every non-forgedinfire test snapshot (e.g.
+        # fire_m11i's "AU" label on a genuinely comoving-kpc/h snapshot).
+        unit = pf.meta.get("unit_label", "code units")
         sb = None
         if scalebar == "auto":
-            sb = output.auto_scalebar(fov, pixels, unit="AU")
+            sb = output.auto_scalebar(fov, pixels, unit=unit)
         elif isinstance(scalebar, dict):
             sb = scalebar
         label = panel_label if panel_label is not None else output.build_panel_label(
             field=field, style=style, color_field=color_field, orientation=orientation,
-            fov=fov, unit="AU", backend=backend)
+            fov=fov, unit=unit, backend=backend)
         output.save_image(image, fname, scalebar=sb, panel_label=label,
                            background="black" if background == (0, 0, 0) else background)
 
@@ -467,13 +509,14 @@ def _render_lines(source, snum, field, ptype, style, center, orientation, view_d
         image = np.concatenate([rgb, np.ones(rgb.shape[:2] + (1,), dtype=np.float32)], axis=-1)
 
     if fname:
+        unit = pf.meta.get("unit_label", "code units")  # see render_snapshot's identical fix above
         sb = None
         if scalebar == "auto":
-            sb = output.auto_scalebar(fov, pixels, unit="AU")
+            sb = output.auto_scalebar(fov, pixels, unit=unit)
         elif isinstance(scalebar, dict):
             sb = scalebar
         label = panel_label if panel_label is not None else output.build_panel_label(
-            field=field, style=style, orientation=orientation, fov=fov, unit="AU", backend=backend)
+            field=field, style=style, orientation=orientation, fov=fov, unit=unit, backend=backend)
         output.save_image(image, fname, scalebar=sb, panel_label=label,
                           background="black" if background == (0, 0, 0) else background)
 

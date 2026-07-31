@@ -36,12 +36,25 @@ def archive_gallery(label: str = "session") -> Optional[str]:
     return dest
 
 
-def render_pair(snapshot, field, style, fov, res=256, pixels=1024, ptype=0,
+def render_pair(snapshot, field, style, fov, res=512, pixels=1024, ptype=0,
                 rcut_factor=3, prefix="render", backend="raymarch", verbose=True,
                 center="auto", **tf_kwargs):
     """Render both edge-on and face-on views of `field` at the same FOV,
     reusing the same cache mechanism grid_field already has (each
-    orientation grids once; re-running the same call is free)."""
+    orientation grids once; re-running the same call is free).
+
+    `res=512` [changed 2026-07-31 from 256, PERMANENT FIX -- see api.py's
+    render_snapshot docstring for the full res=384->512 story]: res=256 was
+    this helper's own separate, even-lower-than-api.py's-old-384-default
+    value, and every gallery image generated via render_pair (i.e. most of
+    this project's own test/exploration images, including all of the "item5
+    new snapshot" renders Phil reviewed and called "blob"/smooth/structure-
+    less) was built at this severely under-resolved cube size. Confirmed
+    directly: bumping to res=512 on forgedinfire_midres at fov=5000 AU turns
+    a smooth blobby spiral into one with genuine resolved filamentary/braided
+    substructure -- the SAME underlying reconstruction, just no longer
+    discarded by an overly coarse output grid before it reaches the transfer
+    function."""
     from render3d import load_particles, grid_field
     from render3d import transfer, output
     from render3d.raymarch import render_volume

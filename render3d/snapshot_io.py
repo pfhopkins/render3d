@@ -157,6 +157,91 @@ _HUBBLE_VELOCITY = {"Velocities"}
 _HUBBLE_DENSITY = {"Density", "Pressure"}
 _HUBBLE_MASS = {"Masses"}
 
+# Standard astronomical length units in cm, for deriving a human-readable
+# scale-bar/panel-label unit from a snapshot's own UnitLength_In_CGS header
+# value -- **real bug fix, 2026-07-31** [Phil: "don't assume everything has
+# AU units, they dont. FIRE for example the units are comoving kiloparsec/h"].
+# Every render3d gallery image up to this point hardcoded unit="AU" at the
+# api.py call sites regardless of which snapshot was being rendered --
+# correct only for the forgedinfire family (UnitLength_In_CGS=1.496e13 cm,
+# exactly 1 AU) and silently WRONG (not just cosmetically off, a real
+# mislabeled physical figure) for every other test snapshot: fire_m11i
+# (UnitLength_In_CGS=4.5378e21 cm = 1 kpc / HubbleParam(0.68) -- i.e. this
+# run's parameter file baked h into the unit itself, so raw Coordinates are
+# stored in comoving kpc/h and the label must say so unless/until the a/h
+# correction below has actually been applied), sedov/blob (UnitLength_In_CGS
+# = 3.085678e21 cm = 1 kpc exactly, even though these are idealized small-
+# scale test problems -- that's genuinely what their headers declare, not a
+# render3d assumption), core (UnitLength_In_CGS=3.085678e18 cm = 1 pc). See
+# `_derive_unit_label` below and its use in `load_particles`'s meta dict.
+_UNIT_CM = {"pc": 3.0856775814913673e18, "AU": 1.495978707e13,
+           "kpc": 3.0856775814913673e21, "Mpc": 3.0856775814913673e24,
+           "Rsun": 6.957e10}
+
+
+def _nearest_unit(value_cgs: float):
+    """Nearest standard-unit (name, |log10 ratio|) to `value_cgs`, or
+    (None, inf) if value_cgs isn't positive."""
+    if not value_cgs or value_cgs <= 0:
+        return None, float("inf")
+    best_name, best_dist = None, float("inf")
+    for name, cm in _UNIT_CM.items():
+        dist = abs(np.log10(value_cgs / cm))
+        if dist < best_dist:
+            best_name, best_dist = name, dist
+    return best_name, best_dist
+
+
+def _derive_unit_label(unit_length_cgs: float, cosmological: bool, units_to_physical: bool,
+                       hubble: float) -> str:
+    """Map a snapshot's UnitLength_In_CGS to a human-readable unit name, so
+    panel labels/scale bars report the unit the numbers are ACTUALLY in
+    rather than a hardcoded guess (**real bug, see the module-level note
+    above `_UNIT_CM`**: every render3d call site previously hardcoded
+    unit="AU" regardless of snapshot).
+
+    Two cases, checked in order (tolerance 1% -- GIZMO unit choices are exact
+    multiples of cm/AU/pc/kpc/Mpc in every test snapshot checked, not
+    approximate, so a loose match would risk mislabeling rather than falling
+    back honestly):
+    1. `unit_length_cgs` itself matches a standard unit directly (e.g.
+       forgedinfire's 1.496e13 cm = AU exactly, core's 3.0857e18 cm = pc
+       exactly) -- use that name, with a 'c'+'/h' comoving-per-h wrapper only
+       if the caller asked for raw (not physical-converted) cosmological
+       units.
+    2. `unit_length_cgs * hubble` matches instead (found on fire_m11i:
+       UnitLength_In_CGS=4.5378e21 cm = (1 kpc)/HubbleParam(0.68) exactly --
+       this snapshot's own parameter file baked 1/h directly into its
+       UnitLength_In_CGS rather than the more common convention of a
+       fixed, h-independent UnitLength_in_cm with h handled purely via the
+       separate ascale*hinv array correction already applied to Coordinates
+       -- see load_particles/`_HUBBLE_LENGTH`). Labeled 'ckpc/h'-style
+       regardless of `units_to_physical` in this branch specifically,
+       since detecting this pattern at all is itself evidence the sim's own
+       convention is the comoving-per-h one Phil described ("FIRE... units
+       are comoving kiloparsec/h") -- **this is a labeling-only fix; it does
+       NOT change any numeric conversion in load_particles, and does not
+       resolve whether that pre-existing ascale*hinv correction is single-
+       or double-counising in the h/kpc part of the header for a snapshot
+       like this one, which would be a separate, unverified concern (see
+       HANDOFF.md) requiring cross-checking against gizmopy's own reference
+       behavior before touching any array-value math**.
+
+    Falls back to 'code units' (not a wrong guess) if neither matches within
+    tolerance."""
+    name, dist = _nearest_unit(unit_length_cgs)
+    if dist <= 0.01:
+        if cosmological and not units_to_physical:
+            return f"c{name}/h"
+        return name
+
+    if hubble and hubble > 0:
+        name_h, dist_h = _nearest_unit(unit_length_cgs * hubble)
+        if dist_h <= 0.01:
+            return f"c{name_h}/h" if cosmological else name_h
+
+    return "code units"
+
 
 class SnapshotReader:
     """Owns the resolved file list + header for one snapshot; reads datasets on demand."""
@@ -839,6 +924,14 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
         # the first edgeon_cyl render came back pixel-identical to the
         # faceon render because of exactly this collision.
         orientation=orientation if isinstance(orientation, str) else repr(orientation),
+        # real bug fix, 2026-07-31: unit_label derived from the snapshot's OWN
+        # header (UnitLength_In_CGS + cosmological/HubbleParam), not a
+        # hardcoded "AU" -- see _derive_unit_label's docstring. api.py's
+        # render_snapshot/_render_lines must read this from pf.meta instead
+        # of passing a literal unit="AU" to output.auto_scalebar/build_panel_label.
+        unit_label=_derive_unit_label(
+            float(reader.header.get("UnitLength_In_CGS", reader.header.get("UnitLength_in_cm", 0.0))),
+            reader.cosmological, units_to_physical, reader.hubble),
     )
     return ParticleField(pos=pos_r, mass=mass, hsml=hsml, fields=out_fields, meta=meta)
 
