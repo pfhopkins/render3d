@@ -137,6 +137,8 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
         max_depth = tf_kwargs.pop("max_depth", 16)
         ambient_radiance = tf_kwargs.pop("ambient_radiance", 1.0)
         ambient_color = tf_kwargs.pop("ambient_color", (1.0, 1.0, 1.0))
+        envmap_path = tf_kwargs.pop("envmap_path", None)
+        envmap_scale = tf_kwargs.pop("envmap_scale", 1.0)
         mitsuba_variant = tf_kwargs.pop("mitsuba_variant", "llvm_ad_rgb")
 
         # central bright source (design doc §5.9 mixing options, Phil 2026-07-31):
@@ -202,6 +204,7 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
         rgb = render_mitsuba(cube, tf, size=fov, color_cube=color_cube, pixels=pixels, spp=spp,
                              sigma_scale=sigma_scale, albedo_scale=albedo_scale, phase_g=phase_g,
                              max_depth=max_depth, ambient_radiance=ambient_radiance, ambient_color=ambient_color,
+                             envmap_path=envmap_path, envmap_scale=envmap_scale,
                              central_source_radiance=central_source_radiance, central_source_pos=central_source_pos,
                              central_source_radius=central_source_radius, central_source_color=central_source_color,
                              star_pos=star_pos, star_luminosity=star_lum, star_radius=star_radius,

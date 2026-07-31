@@ -184,6 +184,7 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                    sigma_scale: float = 1.0, albedo_scale: float = 1.0, phase_g: float = 0.0,
                    max_depth: int = 16,
                    ambient_radiance: float = 1.0, ambient_color=(1.0, 1.0, 1.0),
+                   envmap_path: Optional[str] = None, envmap_scale: float = 1.0,
                    central_source_radiance: Optional[float] = None, central_source_pos=(0.0, 0.0, 0.0),
                    central_source_radius: Optional[float] = None, central_source_color=(1.0, 0.9, 0.7),
                    star_pos: Optional[np.ndarray] = None, star_luminosity: Optional[np.ndarray] = None,
@@ -242,7 +243,16 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
         },
     }
 
-    if ambient_radiance > 0:
+    if envmap_path:
+        # An HDRI background (starfield/nebula/whatever) instead of a flat
+        # constant fill -- richer, directional lighting for a genuinely
+        # different look, without hand-deriving a sun/sky model that doesn't
+        # fit this domain anyway (mitsuba's 'sunsky' plugin is an atmospheric
+        # outdoor-scene model; not a good physical fit for a gas cloud in
+        # space, so deliberately not wired up here). `envmap_path` takes
+        # precedence over `ambient_radiance` -- use one or the other.
+        scene_dict["ambient"] = {"type": "envmap", "filename": envmap_path, "scale": envmap_scale}
+    elif ambient_radiance > 0:
         scene_dict["ambient"] = {"type": "constant",
                                  "radiance": {"type": "rgb", "value": [ambient_radiance * c for c in ambient_color]}}
 
@@ -263,8 +273,21 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
         n_total = len(particle_pos)
         n_pick = min(particle_n, n_total)
         if particle_weight is not None:
+            # Sample in LOG space, not linear -- found necessary via a real
+            # comparison, not assumed: 'PhotonEnergy' (an RHD field some
+            # snapshots carry, see sum_rhd_bands) spans ~8 orders of
+            # magnitude near an SMBH (vs. ~3-4 for mass), so a linear-weighted
+            # choice degenerates to picking the same handful of
+            # highest-weight particles almost every time -- all `particle_n`
+            # lights cluster in one spot instead of usefully spreading. Same
+            # failure mode this project already hit for Density (needed
+            # log-space reconstruction) and TF percentile calibration (needed
+            # volume weighting) -- high-dynamic-range astrophysical fields
+            # need log treatment by default, not as a special case.
             w = np.clip(np.asarray(particle_weight, dtype=float), 0, None)
-            p = w / w.sum() if w.sum() > 0 else None
+            logw = np.log10(np.clip(w, 1e-30, None))
+            logw -= logw.min()
+            p = logw / logw.sum() if logw.sum() > 0 else None
         else:
             p = None
         idx = rng.choice(n_total, size=n_pick, replace=False, p=p)
