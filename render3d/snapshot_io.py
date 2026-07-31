@@ -497,7 +497,68 @@ def _resolve_orientation(orientation, view_dir, up, pos, vel, mass, center, fov)
 
 
 def _cylindrical_unwrap(pos_faceon: np.ndarray) -> np.ndarray:
-    """'edgeon_cyl' / 'cylindrical' orientation: a coordinate transform
+    """**DISABLED as of 2026-07-31 -- see `load_particles`'s NotImplementedError
+    for why callers can no longer reach this function via orientation=
+    'edgeon_cyl'/'cylindrical'.** Left in place (not deleted) because the
+    function itself is not wrong as a pure coordinate-math primitive -- it's
+    the *use* of it (warping continuous 3D particle positions pre-reconstruction,
+    with y_disk double-booked as both a fold input and the volumetric depth
+    axis) that produces a real, numerically-verified artifact:
+
+    1. **Jump discontinuity**: as x_disk crosses 0 at fixed y_disk, the
+       output horizontal position R_signed jumps from -|y_disk| to +|y_disk|
+       -- a discontinuity of size 2*|y_disk|, confirmed directly on the
+       forgedinfire snapshot (real particle pairs differing by <0.1 AU in
+       x_disk at |y_disk|~5000 AU land ~10000 AU apart in the output image).
+    2. **Jacobian collapse / caustic**: dR/dx_disk = x_disk/sqrt(x_disk^2+y_disk^2)
+       -> 0 as x_disk -> 0 at fixed y_disk (confirmed numerically: e.g.
+       y_disk=5000, dR/dx_disk drops from 0.01 at x_disk=50 to 2e-6 at
+       x_disk=0.01) -- a whole neighborhood of physically continuous, smoothly
+       varying material gets compressed into a thin ridge at R=|y_disk|,
+       manufacturing a spurious bright/sharp feature there regardless of the
+       real underlying density field.
+    3. On forgedinfire (rcut=15000 AU), ~20% of particles (43698/222438) have
+       |x_disk|<5 AU -- i.e. a large fraction of the mass sits close enough to
+       the singular seam that this is not an edge-case rounding issue, it
+       dominates the image.
+
+    Together these exactly reproduce the "sharp cuts and huge discontinuities
+    along exact coordinate axes" Phil identified directly (2026-07-31) as
+    "100% an artifact." The earlier finding in this session's predecessor
+    (a raw particle scatter in the same warped coordinates shows the same
+    hourglass/wing shape, taken at the time as evidence of real physical
+    structure) was Phil's explicit correction target: matching artifacts in
+    both the volumetric render and a naive scatter do not imply the artifact
+    is physical -- they imply it originates upstream of both, in the
+    coordinate transform itself, which is exactly items (1)/(2) above.
+
+    Re-verified against pfh_python source directly (not re-guessed): every
+    call site that actually uses this sign(x)*sqrt(x^2+...) fold
+    (`superzoom_rad.py`'s `examine_torques`/`torque_map`/`szoom_inner_explore`,
+    `mm_coordinates.py`'s `coordinates_rotate(coordinates_cylindrical=1)`) is a
+    flat 2D scatter (`marker=','`, no continuity/smoothness assumption
+    between neighboring points) or an azimuthally-binned radial profile --
+    never a continuous, kernel-reconstructed 3D field with a depth axis.
+    `image_maker.py` (pfh_python's actual image-making/rendering code, as
+    opposed to its profile/torque-diagnostic scripts) has NO cylindrical
+    projection mode at all. The original port's choice to reuse y_disk as
+    both a fold input and render3d's depth axis was a render3d-specific
+    addition with no pfh_python precedent (needed only because render3d's
+    raymarch architecture requires *some* depth axis, which this 2D-only
+    diagnostic technique never needed) -- and is exactly what turns a
+    reversible-looking fold into a genuinely artifact-producing one for a
+    volumetric render. A correct fix would need a structurally different
+    approach (e.g. true azimuthal binning/deposition into (R,z) cells in
+    cylindrical coordinates -- collapsing phi by integration, not by a
+    per-particle position substitution before an inherently-Cartesian kernel
+    reconstruction), which is a new algorithm, not a bug fix -- out of scope
+    for this session's time budget. Disabled explicitly (NotImplementedError)
+    rather than left reachable and silently wrong.
+
+    --- original docstring below, still accurate as a description of what
+    the (now-unreachable) transform mathematically does ---
+
+    'edgeon_cyl' / 'cylindrical' orientation: a coordinate transform
     applied to PARTICLE POSITIONS ONLY (never vector fields -- it has no
     consistent meaning for a vector, and HANDOFF/design intent is explicitly
     "a coordinate transform applied to the particle positions... BEFORE
@@ -652,15 +713,58 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
     'MagneticField.mag', or derived names like 'Temperature'). Coordinates,
     Masses, and a smoothing length are always loaded/derived regardless.
 
-    `orientation='edgeon_cyl'` (alias `'cylindrical'`): plain edge-on, but
-    with the horizontal image axis replaced by a signed cylindrical-radius
-    "unwrap" (ported from pfh_python's FIRE zoom-analysis convention -- see
-    `_cylindrical_unwrap`'s docstring for the exact transform, the source
-    functions it was ported from, and why this reads more clearly than plain
-    Cartesian edge-on for a disky/axisymmetric-ish system). Uses the same
-    angular-momentum-axis estimation as 'faceon'/'edgeon'; falls back the
-    same way if no well-defined axis is found.
+    `orientation='edgeon_cyl'` (alias `'cylindrical'`): **DISABLED, raises
+    NotImplementedError** -- see `_cylindrical_unwrap`'s docstring (2026-07-31
+    update) for the full, numerically-verified root-cause finding. Do not
+    re-enable this without first designing a genuinely different
+    (non-position-warping) rendering path -- re-enabling the current
+    position-warp implementation would silently reintroduce a confirmed
+    geometric artifact, not just a rough edge.
     """
+    if orientation in CYLINDRICAL_ORIENTATIONS:
+        raise NotImplementedError(
+            f"orientation={orientation!r} is disabled (2026-07-31). The "
+            "position-warp implementation (_cylindrical_unwrap) was confirmed, "
+            "via direct numerical inspection of real particle data on this "
+            "project's own forgedinfire test snapshot, to produce a genuine "
+            "geometric artifact -- not real physical structure: the transform "
+            "sign(x_disk)*sqrt(x_disk**2+y_disk**2) has (a) a true jump "
+            "discontinuity of size 2*|y_disk| in the output horizontal "
+            "position as x_disk crosses zero (verified directly: e.g. two "
+            "particles differing by <0.1 AU in x_disk at y_disk~5000 AU land "
+            "~10000 AU apart in the rendered image), and (b) a Jacobian "
+            "dR/dx_disk -> 0 as x_disk -> 0 at fixed y_disk, meaning a whole "
+            "neighborhood of physically continuous material gets compressed "
+            "into a thin caustic ridge at R=|y_disk| -- together these produce "
+            "exactly the 'sharp cuts / huge discontinuities along coordinate "
+            "axes' Phil identified directly (2026-07-31), and the earlier "
+            "prior-session finding that a raw particle scatter in the same "
+            "warped coordinates shows the identical hourglass/wing shape does "
+            "NOT mean it's real structure -- it means the artifact is baked "
+            "into the coordinate transform itself, upstream of both the "
+            "scatter and the volumetric render (Phil's correction). Re-grepped "
+            "pfh_python directly: every source usage of this exact transform "
+            "(superzoom_rad.py's examine_torques/torque_map/szoom_inner_explore, "
+            "mm_coordinates.py's coordinates_rotate) is a FLAT 2D scatter or "
+            "azimuthally-binned radial-profile plot with NO third depth axis "
+            "and no continuity/smoothness assumption between neighboring "
+            "points -- image_maker.py (pfh_python's actual image-making code) "
+            "has zero cylindrical-projection mode. Folding two independently-"
+            "structured, non-axisymmetric in-plane coordinates (x_disk, y_disk) "
+            "together, THEN reusing one of them (y_disk) a second time as the "
+            "volumetric depth/occlusion axis (a render3d-specific addition "
+            "with no pfh_python precedent, needed only because render3d's "
+            "raymarch architecture requires a depth axis that this 2D-only "
+            "technique never had), is precisely what manufactures the jump "
+            "and the caustic. A correct 'cylindrical edge-on' would need a "
+            "structurally different rendering path (e.g. genuine azimuthal "
+            "binning of density into (R,z) shells -- a real deposition/"
+            "reconstruction method in cylindrical coordinates, not a "
+            "per-particle position warp before an inherently-Cartesian "
+            "kernel reconstruction) -- out of scope to build and validate in "
+            "this session; disabled rather than left silently wrong. See "
+            "_cylindrical_unwrap's docstring for the full numeric verification."
+        )
     reader = SnapshotReader(source, snum=snum, units_to_physical=units_to_physical, **kwargs)
     if reader.npart_total(ptype) < 1:
         raise ValueError(f"No particles of PartType{ptype} in this snapshot")

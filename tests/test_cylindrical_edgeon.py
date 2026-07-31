@@ -59,37 +59,36 @@ def test_cylindrical_unwrap_signed_radius_and_axes():
 
 
 def test_cylindrical_unwrap_matches_faceon_by_hand(forgedinfire_path=None):
-    """End-to-end: orientation='edgeon_cyl' on the real snapshot must equal
-    _cylindrical_unwrap applied to orientation='faceon' positions from the
-    SAME call (same center/rotation) -- i.e. 'edgeon_cyl' really is "the
-    faceon frame, unwrapped," not some independently-drifted rotation path.
-    Skips cleanly if the real test snapshot isn't available on this machine.
+    """**Updated 2026-07-31: orientation='edgeon_cyl'/'cylindrical' is now
+    disabled** (see snapshot_io.load_particles's NotImplementedError and
+    _cylindrical_unwrap's updated docstring for the full, numerically-verified
+    root-cause finding -- the position-warp transform has a genuine jump
+    discontinuity and a Jacobian-collapse caustic, confirmed directly on real
+    particle data, not a rendering-side bug). This test now just confirms the
+    feature stays cleanly disabled (raises NotImplementedError, does not
+    silently fall through to some other orientation) rather than checking its
+    old (now-removed) end-to-end numerical behavior. The pure-math check that
+    `_cylindrical_unwrap` itself still computes the documented (still
+    mathematically correct, just not safe to use pre-reconstruction) transform
+    remains in test_cylindrical_unwrap_signed_radius_and_axes above.
     """
     import os
+    from render3d.snapshot_io import load_particles
+
     path = forgedinfire_path or (
         "/Users/phopkins/Documents/work/code/gizmo/gizmo_vscode/gpu_bench_new.worktrees/"
         "gpu_kokkos_unified_testprobs2/test/forgedinfire/forgedinfire_ics.hdf5"
     )
-    if not os.path.exists(path):
-        print("test_cylindrical_unwrap_matches_faceon_by_hand: SKIPPED (no test snapshot on this machine)")
-        return
-
-    from render3d.snapshot_io import load_particles
-
-    pf_face = load_particles(path, ptype=0, fields=[], center="ptype3", orientation="faceon",
-                             rcut=5000.0, verbose=False)
-    pf_cyl = load_particles(path, ptype=0, fields=[], center="ptype3", orientation="edgeon_cyl",
+    for orientation in ("edgeon_cyl", "cylindrical"):
+        raised = False
+        try:
+            load_particles(path, ptype=0, fields=[], center="ptype3", orientation=orientation,
                             rcut=5000.0, verbose=False)
-
-    # Both orientations should keep the same particles (same rcut/center/axis
-    # estimate -- edgeon_cyl deliberately reuses the faceon rotation matrix
-    # before the nonlinear unwrap, see _resolve_orientation).
-    assert pf_face.n == pf_cyl.n
-
-    expected = _cylindrical_unwrap(pf_face.pos)
-    assert np.allclose(expected, pf_cyl.pos, atol=1e-6)
-    print("test_cylindrical_unwrap_matches_faceon_by_hand: real snapshot check OK "
-         f"({pf_face.n} particles)")
+        except NotImplementedError:
+            raised = True
+        assert raised, f"orientation={orientation!r} should raise NotImplementedError (disabled 2026-07-31)"
+    print("test_cylindrical_unwrap_matches_faceon_by_hand: OK "
+          "(edgeon_cyl/cylindrical confirmed disabled, raises NotImplementedError)")
 
 
 def test_gridding_cache_key_distinguishes_faceon_from_edgeon_cyl():

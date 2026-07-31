@@ -88,12 +88,35 @@ def _enforce_cache_budget(cache_dir: str, budget_bytes: int):
 
 
 def _fix_boxsize(M: Meshoid):
+    """meshoid>=1.49 regression: Meshoid.__init__ leaves self.boxsize as None
+    for non-periodic data instead of the -1.0 sentinel the numba grid
+    kernels (DepositToGrid/InterpToGrid) expect (see meshoid/Meshoid.py: the
+    "self.boxsize = -1.0" line under `if self.boxsize is None:` is commented
+    out). Patch it here rather than depend on an upstream fix landing.
+
+    **CALL-ORDER WARNING, real bug found 2026-07-31 testing a non-FIRE
+    ("core" collapse test) snapshot**: -1.0 is a meshoid-internal-numba-
+    kernel-only convention, NOT scipy's own "non-periodic" sentinel (that's
+    `boxsize=None`). `Meshoid.BuildTree` passes `self.boxsize` straight
+    through to `scipy.spatial.cKDTree(pos, boxsize=self.boxsize)` -- so if
+    this function runs BEFORE the tree has been built/cached (e.g. before
+    the first `M.density`/`M.tree` access), the KDTree itself gets built
+    with the literal invalid value `boxsize=-1.0`, which is not a valid
+    scipy periodicity spec. Confirmed directly: this made `grid_field()`
+    hang indefinitely (not error, not obviously wrong output -- just never
+    return) on the "core" snapshot's `M.tree.query()` calls, isolated by
+    bisecting exactly this call order (a comparable call with `M.boxsize`
+    left at `None` through tree-build, or set AFTER, both completed in
+    <1s). `gridding.grid_field` now only calls this AFTER `M.density`/the
+    tree is already built (for 'mls', which needs meshoid's own boxsize-
+    aware `InterpToGrid`), and never calls it at all for 'wrecon' (which
+    never touches meshoid's own boxsize-dependent kernels, so the sentinel
+    serves no purpose on that path and only risks this exact corruption).
+    Any OTHER future caller of this function must preserve that ordering:
+    build/cache M.tree (e.g. via M.density or an explicit M.TreeUpdate())
+    before calling this, not after.
+    """
     if M.boxsize is None:
-        # meshoid>=1.49 regression: Meshoid.__init__ leaves self.boxsize as None
-        # for non-periodic data instead of the -1.0 sentinel the numba grid
-        # kernels expect (see meshoid/Meshoid.py: the "self.boxsize = -1.0"
-        # line under `if self.boxsize is None:` is commented out). Patch it
-        # here rather than depend on an upstream fix landing.
         M.boxsize = -1.0
 
 
@@ -160,14 +183,34 @@ def grid_field(pf: ParticleField, field: str, res: int = 384, size: Optional[flo
             cube = np.divide(num, den, out=np.zeros_like(num), where=den > 0)
     elif method in ("mls", "wrecon"):
         M = meshoid_instance or Meshoid(pf.pos, m=pf.mass, des_ngb=des_ngb, boxsize=boxsize)
-        _fix_boxsize(M)
+        # _fix_boxsize NOT called here (moved below, mls-only) -- see its
+        # docstring for a real bug found testing a non-FIRE snapshot ("core",
+        # a collapse test): setting M.boxsize=-1.0 BEFORE anything triggers
+        # Meshoid's lazy tree build (M.density does, via TreeUpdate) corrupts
+        # the tree itself, since Meshoid.BuildTree passes M.boxsize straight
+        # through to scipy.spatial.cKDTree(pos, boxsize=...) -- and -1.0 is
+        # not scipy's own "non-periodic" sentinel (that's boxsize=None), it's
+        # meshoid-internal-numba-kernel-only convention. Compute density
+        # (which builds+caches M.tree) FIRST, while M.boxsize is still
+        # whatever grid_field resolved it to (None for non-periodic, or the
+        # real positive box length for periodic) -- both valid for scipy.
         f = M.density if field == "Density" else pf[field]
         use_log = log_space if log_space is not None else bool(np.all(f > 0))
 
         if method == "wrecon":
+            # weighted_reconstruct_to_grid only ever touches M.tree/M.pos/
+            # M.D() -- never meshoid's own boxsize-dependent numba kernels
+            # (DepositToGrid/InterpToGrid) -- so _fix_boxsize's -1.0 sentinel
+            # is never needed on this path at all, avoiding the corruption
+            # risk above entirely rather than just reordering around it.
             cube = weighted_reconstruct_to_grid(M, f, size=size, center=np.asarray(center), res=res,
                                                 des_ngb=des_ngb, log_space=use_log)
         else:
+            # M.InterpToGrid IS one of meshoid's own boxsize-dependent numba
+            # kernels -- safe to set the sentinel now since M.tree/M.density
+            # are already built+cached above (from the f = M.density line),
+            # so BuildTree never runs again with the corrupted value.
+            _fix_boxsize(M)
             # Reconstructing a strictly-positive, high-dynamic-range field in
             # LINEAR space is numerically catastrophic: a small fractional
             # gradient error becomes an enormous absolute overshoot wherever

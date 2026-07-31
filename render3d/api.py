@@ -162,7 +162,7 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
                      vmin=None, vmax=None, color_vmin=None, color_vmax=None,
                      low_pct=None, high_pct=None, color_low_pct=None, color_high_pct=None,
                      des_ngb=32, shading=True, ambient=0.35, ao=0.5, fog=0.35,
-                     light=(0.3, -0.5, 1.0), background=(0.0, 0.0, 0.0),
+                     light=(0.3, -0.5, 1.0), background=(0.0, 0.0, 0.0), periodic=None,
                      fname=None, scalebar="auto", panel_label=None,
                      return_scene=False, verbose=True, **tf_kwargs) -> np.ndarray:
     """`pixels=None` (default) picks a backend-appropriate default: 2048 for
@@ -171,6 +171,26 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
     inherit raymarch's default here). `**tf_kwargs` forwards to the TF
     builder for style-specific knobs (alpha_scale/gamma for 'cloud'/'phase',
     n_layers/width for 'shells') -- see transfer.py.
+
+    `periodic=None` (default: snapshot_io's heuristic; True/False overrides
+    it) -- **real gap found and fixed 2026-07-31**: design doc §5.1 requires
+    this be overridable, and `load_particles` already supported a `periodic=`
+    kwarg, but `render_snapshot` never accepted or forwarded one -- the
+    escape hatch existed but was unreachable from the one-call API. Found
+    testing a real "blob" (cloud-crushing) snapshot: a periodic transverse
+    box (x,y) with a much-longer-than-boxsize open flow axis (z spans ~3x
+    BoxSize) is a real, not-hypothetical case that needs this override --
+    meshoid's periodic `cKDTree` requires ALL 3 axes' data in `[0, boxsize)`
+    with one scalar boxsize, which is fundamentally incompatible with mixed
+    per-axis periodicity (out of scope to fix generally this session -- see
+    HANDOFF.md) and even for a genuinely uniform periodic box, render3d
+    recenters particles into `[-fov/2, fov/2)` around the region of interest
+    before gridding, which is not `[0, boxsize)` either. For any FOV-limited
+    local zoom (FOV well under the box size, this project's primary use
+    case per design doc §5.1's rcut note "skipped when periodic and
+    FOV~box"), forcing `periodic=False` is the correct, safe choice -- no
+    wraparound is expected or needed within a small sub-region away from the
+    box edges.
     """
     if backend not in _BACKENDS:
         raise NotImplementedError(f"backend='{backend}' is not implemented yet; available: {list(_BACKENDS)}")
@@ -188,7 +208,7 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
 
     fields = [field] + ([color_field] if color_field else [])
     pf = load_particles(source, snum=snum, ptype=ptype, fields=fields, center=center,
-                         orientation=orientation, view_dir=view_dir, up=up,
+                         orientation=orientation, view_dir=view_dir, up=up, periodic=periodic,
                          rcut=(3 * fov if fov else None), verbose=verbose)
 
     if fov is None:

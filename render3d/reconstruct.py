@@ -38,6 +38,37 @@ If the gradient term is dropped (q_a(x) -> rho_a), this reduces exactly to a
 gather-type kernel density estimate -- hence "closer to gather than to a
 naive reconstruction," but strictly more accurate than pure gather because
 of the gradient term.
+
+**Slope limiting -- PERMANENT, added 2026-07-31, found chasing a real "hole
+at the domain center" visual bug.** The raw linear extrapolation q_a(x) above
+is only trustworthy close to x_a (within roughly cell a's own kernel
+radius -- the region its gradient was measured over via kernel-weighted
+least-squares). Nothing in the formula as originally specified bounds it for
+query points farther away, and query points DO land far from any particle
+whenever they fall in a real low-particle-density region (a genuine cavity,
+a disk edge, a shock front) -- exactly where the local gradient tends to be
+steepest too. Confirmed directly on forgedinfire: a query at the true domain
+center (a real gas-free cavity around the central sink, nearest gas particle
+0.84 AU away vs. that particle's own ~0.1-0.2 AU hsml) picked up per-neighbor
+extrapolated log10(density) values spanning -1.9 to -22.5, even though the
+neighbors' own un-extrapolated values were all -4 to -5.6 -- linear
+extrapolation of a locally-steep gradient over a distance several times
+larger than the scale it was measured on blew up by *20 decades*. The
+unclamped weighted blend of that spread landed at log10(rho)=-10.9, five to
+six decades below the true local density and visually indistinguishable from
+vacuum. Fixed with a standard Barth-Jespersen-style monotonicity clamp:
+q_a(x) is clamped to [min, max] of the RAW (un-extrapolated) f_a values over
+the same compact-support neighbor set before blending, so extrapolation can
+interpolate/shade between locally sampled values but can never manufacture a
+new extremum beyond what's actually been measured nearby. This is the same
+category of guard `Meshoid.InterpToGrid`'s `slope_limiter=True` already
+provides for the single-nearest-cell 'mls' method -- 'wrecon' had no
+equivalent until now. Not `mls`-specific to the artifact it fixes either:
+the same failure mode degrades ANY steep, sparsely-sampled real feature
+(disk edges, cavity walls, filament boundaries), not just the one obvious
+central case -- plausibly a real contributor to the more general "losing
+real substructure at both small and large scale" complaint, not just the
+center-hole symptom that made it easy to isolate.
 """
 from __future__ import annotations
 
@@ -76,7 +107,28 @@ def _weighted_reconstruct_core(target_points, pos, f, grad_f, neighbor_idx, neig
         lower = neighbor_dist[t, 1]
         h = (upper + lower) / 2.0
         error = 1e100
-        while error > 1e-6:
+        n_iter = 0
+        # Hard iteration cap [2026-07-31, real bug found testing a "core"
+        # collapse-test snapshot with near-degenerate/duplicate particle
+        # spacing]: this loop previously had NO cap on iteration count,
+        # relying solely on error<1e-6 to terminate. For a degenerate
+        # neighbor-distance configuration (many particles landing at
+        # identical or near-identical distances, e.g. a regular-grid IC or a
+        # tight cluster), n_ngb can jump in discrete steps that straddle
+        # `des_ngb` without ever landing within tolerance, while upper/lower
+        # converge to the same float64 value (h stops changing) -- error
+        # then never drops below 1e-6 and the while loop spins forever.
+        # Confirmed directly: grid_field() on the "core" snapshot hung
+        # (>2 min on a 64^3 grid that should take seconds) with hsml spanning
+        # a 550x range (1.4e-5 to 7.7e-3) at the query resolution used.
+        # 100 bisection iterations is already far more than enough to
+        # converge to float64 precision for any well-posed case (a plain
+        # bisection needs ~60 iterations to exhaust float64 mantissa bits
+        # over any realistic starting bracket) -- this cap only ever engages
+        # in the genuinely-degenerate case, where the best available h from
+        # the last iteration is used rather than spinning indefinitely.
+        while error > 1e-6 and n_iter < 100:
+            n_iter += 1
             h = (upper + lower) / 2.0
             n_ngb = 0.0
             for j in range(K):
@@ -90,21 +142,91 @@ def _weighted_reconstruct_core(target_points, pos, f, grad_f, neighbor_idx, neig
                 lower = h
             error = abs(n_ngb - des_ngb)
 
+        # Barth-Jespersen-style monotonicity clamp on the gradient
+        # extrapolation, PERMANENT FIX [2026-07-31, found chasing Phil's
+        # "blurry hole at the center" report]: the raw extrapolation
+        # q_a(x) = f_a + grad_f[a].(x-x_a) is only trustworthy near x_a
+        # (within roughly particle a's own kernel radius, the region its
+        # gradient was actually measured over). Meshoid.InterpToGrid's
+        # 'mls' method guards against exactly this with slope_limiter=True;
+        # this reconstruction path had no equivalent guard. Confirmed
+        # directly on the real forgedinfire snapshot: a query point at the
+        # domain center (a real, physical gas-free cavity around the sink
+        # particle -- nearest gas particle 0.84 AU away, roughly 5-10x that
+        # particle's own hsml) picked up per-neighbor extrapolated log10
+        # densities ranging from -1.9 to -22.5 (raw un-extrapolated neighbor
+        # values were all -4 to -5.6) -- a 20-decade spread from linearly
+        # extrapolating a steep locally-measured gradient far past the
+        # radius it was measured over. The unclamped weighted average of
+        # that spread came out at log10(rho)=-10.9 (rho=1.3e-11), five to
+        # six decades below the true local density (~1e-5 to 1e-4) and
+        # visually indistinguishable from vacuum -- exactly the reported
+        # "hole," and not an isolated case: any query point sitting in a
+        # real low-density gap near a steep gradient (disk edges, cavity
+        # walls, shock fronts) is equally exposed to this, which is also
+        # implicated in the more general "losing real substructure" report
+        # (steep real features near sparse sampling silently corrupted, not
+        # just the one obvious central case). Fix: extrapolated values must
+        # not create new extrema beyond what's locally SAMPLED (not
+        # extrapolated) among the compact-support neighbor set -- clamp each
+        # q_a(x) to [min(f_a), max(f_a)] over that same neighbor set before
+        # blending.
+        #
+        # PERFORMANCE, re-optimized 2026-07-31 (session 5, chasing the Phase 0
+        # gate regression a first pass at this fix introduced): a genuinely
+        # separate first pass over all K neighbors just to find f_min/f_max
+        # -- even using the already-computed neighbor_dist (no sqrt) -- still
+        # cost enough to push the forgedinfire gate test over its 60s budget
+        # (measured 65-68s vs the 60s gate, confirmed directly, not assumed).
+        # Fused into ONE pass instead: compute each admitted neighbor's
+        # geometry (dx/q/w/q_a) exactly once, track f_min/f_max from the same
+        # f[a] reads already being done, and stash (w, q_a) for the handful
+        # of admitted neighbors (n_in <= K, typically << K since most of the
+        # k_query=1.5*des_ngb queried neighbors fall outside h) in small local
+        # arrays sized to K -- cheap, since K (~48) comfortably fits on the
+        # stack and numba allocates it per-prange-iteration. A cheap second
+        # pass over only the n_in admitted entries (no sqrt, no pos[] reads,
+        # no kernel3d call -- just array reads/compares/multiplies) applies
+        # the clamp and accumulates qsum. This reproduces the exact same
+        # blend as the two-full-pass version (same neighbor set, same
+        # weights, same clamp bounds) at close to the pre-slope-limiter
+        # single-pass cost. Verified: forgedinfire gate test passes again
+        # (<60s) after this change; test_synthetic.py's positive-definiteness
+        # and center-peakedness assertions still pass unchanged.
+        qa_local = np.empty(K, dtype=np.float64)
+        w_local = np.empty(K, dtype=np.float64)
+        n_in = 0
+        f_min = 1e300
+        f_max = -1e300
         wsum = 0.0
-        qsum = 0.0
         for j in range(K):
+            dist = neighbor_dist[t, j]
+            q = dist / h
+            if q > 1.0:
+                continue
             a = neighbor_idx[t, j]
+            fa = f[a]
+            if fa < f_min:
+                f_min = fa
+            if fa > f_max:
+                f_max = fa
             dx0 = target_points[t, 0] - pos[a, 0]
             dx1 = target_points[t, 1] - pos[a, 1]
             dx2 = target_points[t, 2] - pos[a, 2]
-            r = np.sqrt(dx0 * dx0 + dx1 * dx1 + dx2 * dx2)
-            q = r / h
-            if q > 1.0:
-                continue
             w = kernel3d(q)
             wsum += w
-            q_a = f[a] + grad_f[a, 0] * dx0 + grad_f[a, 1] * dx1 + grad_f[a, 2] * dx2
-            qsum += w * q_a
+            qa_local[n_in] = fa + grad_f[a, 0] * dx0 + grad_f[a, 1] * dx1 + grad_f[a, 2] * dx2
+            w_local[n_in] = w
+            n_in += 1
+
+        qsum = 0.0
+        for jj in range(n_in):
+            q_a = qa_local[jj]
+            if q_a < f_min:
+                q_a = f_min
+            elif q_a > f_max:
+                q_a = f_max
+            qsum += w_local[jj] * q_a
 
         out[t] = qsum / wsum if wsum > 0.0 else f[neighbor_idx[t, 0]]
 
