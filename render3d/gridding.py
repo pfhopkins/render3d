@@ -279,3 +279,56 @@ def grid_field(pf: ParticleField, field: str, res: int = 384, size: Optional[flo
         _enforce_cache_budget(cache_dir, DEFAULT_CACHE_BUDGET_BYTES)
 
     return cube
+
+
+def radial_normalize_cube(cube: np.ndarray, size: float, center=(0.0, 0.0, 0.0),
+                          bins: int = 64, log_space: Optional[bool] = None) -> np.ndarray:
+    """Divide a gridded field by its own spherically-averaged radial profile:
+    rho(r,theta,phi) -> rho(r,theta,phi) / <rho(r)>, highlighting fluctuations
+    (spiral arms, clumps, asymmetries) relative to the local mean rather than
+    the overall radial falloff, which otherwise dominates the raw dynamic
+    range and can visually swamp real structure at fixed radius (Phil,
+    2026-08-01: "you could get even fancier ... normalize the LUT to
+    log10[rho(r,theta,phi) / <rho(r)>]").
+
+    Returns a NEW cube, same shape, strictly positive by construction (a
+    ratio of positive quantities) -- feed it straight into cloud()/shells()/
+    render_volume exactly like any other field; their own log-space handling
+    recovers log10(rho/<rho(r)>) automatically, no special-casing needed
+    downstream. This is a presentation choice (changes what the image
+    encodes -- local contrast vs. absolute density), not a replacement for
+    the normal cube -- opt in explicitly, do not silently substitute this
+    for the real field.
+
+    `bins`: number of radial shells for the <rho(r)> profile (linear in r
+    from 0 to the cube's own corner distance); empty bins (can happen at
+    large r for a small/zoomed cube) are filled by linear interpolation from
+    their nearest populated neighbors so the profile stays finite everywhere
+    a query might land.
+    """
+    res = cube.shape[0]
+    x = np.linspace(-size / 2, size / 2, res + 1)
+    x = (x[1:] + x[:-1]) / 2
+    X, Y, Z = np.meshgrid(x, x, x, indexing="ij")
+    center = np.asarray(center, dtype=float)
+    r = np.sqrt((X - center[0]) ** 2 + (Y - center[1]) ** 2 + (Z - center[2]) ** 2)
+
+    use_log = log_space if log_space is not None else bool(np.all(cube > 0))
+    field = np.log10(np.clip(cube, 1e-300, None)) if use_log else cube
+
+    r_edges = np.linspace(0.0, r.max() + 1e-10, bins + 1)
+    bin_idx = np.clip(np.digitize(r.ravel(), r_edges) - 1, 0, bins - 1)
+    counts = np.bincount(bin_idx, minlength=bins)
+    sums = np.bincount(bin_idx, weights=field.ravel(), minlength=bins)
+    with np.errstate(invalid="ignore"):
+        profile = sums / np.maximum(counts, 1)
+    valid = counts > 0
+    if valid.sum() >= 2:
+        empty = ~valid
+        profile[empty] = np.interp(np.flatnonzero(empty), np.flatnonzero(valid), profile[valid])
+    elif valid.sum() == 1:
+        profile[:] = profile[valid][0]
+
+    mean_field = profile[bin_idx].reshape(cube.shape)
+    log_ratio = field - mean_field  # log10(rho) - log10(<rho(r)>) = log10(rho/<rho(r)>)
+    return 10.0 ** log_ratio if use_log else log_ratio

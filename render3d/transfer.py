@@ -179,26 +179,67 @@ def glow(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Optio
 
 def shells(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Optional[np.ndarray] = None,
            cmap: str = "inferno", n_layers: int = 5, width: float = 0.02,
-           alpha_scale: float = 0.02, low_pct=50.0, high_pct=99.9,
+           alpha_scale: float = 0.06, low_pct=50.0, high_pct=99.995,
+           level_gamma: float = 2.0, level_range=(0.05, 0.98),
            weights: Optional[np.ndarray] = None) -> TransferFunction:
     """Sum of narrow log-spaced Gaussian opacity layers, colormap-sampled at
     each layer's level: nested translucent isosurfaces (yt tf.add_layers
     equivalent). This is the 'iso-contours with translucency' preset.
     `sigma` is opacity-per-cell, same semantics/rationale as `cloud()` above.
     `weights`: see cloud()'s docstring -- pass volume_weights(mass, density)
-    when calibrating from particle-level (non-grid) data."""
+    when calibrating from particle-level (non-grid) data.
+
+    **Real diagnostic history, 2026-08-01 (three attempts, keep this -- the
+    first two were wrong in instructive ways):**
+    1. First guess: widen `low_pct`/`high_pct` from `cloud()`'s inherited
+       (50.0, 99.9), reasoning that `cloud()`'s low_pct=50 exists only to
+       push a smooth ramp's floor above a zoom's diffuse envelope and
+       "shouldn't matter" for discrete shell levels. WRONG, confirmed by
+       actually rendering it: dropping low_pct filled the ENTIRE frame with
+       color, no black background anywhere, even at 40x wider FOV. Root
+       cause (checked directly, not guessed): this snapshot's outer
+       envelope is not a numerical near-vacuum tail -- particles at
+       r>1e5 AU (650k of 962k total) span log10(density) from -20 to -7.3
+       with std/mean~8, i.e. genuinely dense, richly turbulent-structured
+       gas extends to large radius, not empty space. `low_pct=50` is
+       exactly what was keeping the lowest shell threshold ABOVE that real
+       (but visually uninteresting at this scale) extended envelope --
+       lowering it let nearly every line of sight cross the faint
+       threshold somewhere. Reverted low_pct back near 50.
+    2. Separately real and worth keeping: `high_pct` WAS too narrow (99.9
+       put every layer in the bottom of the range with none near genuinely
+       dense structure) -- widened to 99.995, which does NOT hurt
+       background cleanliness (a high threshold is by definition rarely
+       crossed) while finally reaching real peak-density structure.
+    3. `level_gamma`/`level_range` [new]: each layer's own opacity is now
+       `alpha_scale * level**level_gamma` (levels in [0,1] fraction of
+       [vmin,vmax]) instead of a flat `alpha_scale` for every layer --
+       Phil's own proposed refinement ("you could go very faint/low-min,
+       and just make that map to 0 instead of 0.15 in your plot... very
+       high on the high-end"), layered on top of fix 2 once fix 1's
+       over-correction was diagnosed and reverted. With `level_gamma=2`, a
+       level near `level_range[0]`=0.05 gets ~0.05**2 ~ 0.0025x alpha_scale
+       (near-invisible haze) while a level near `level_range[1]`=0.98 gets
+       ~0.96x alpha_scale (essentially full opacity) -- graduated
+       brightness by density, and a safety margin if low_pct/high_pct get
+       pushed wider again in the future. `level_range` also replaces the
+       old fixed (0.15, 0.9)
+       placement with wider, tunable bounds now that the low end is
+       self-limiting via level_gamma rather than needing to stay high to
+       avoid visual clutter."""
     if vmin is None or vmax is None:
         auto_lo, auto_hi = auto_log_range(cube, low_pct, high_pct, weights=weights) if cube is not None else (0.0, 1.0)
         vmin = auto_lo if vmin is None else vmin
         vmax = auto_hi if vmax is None else vmax
 
     x = np.linspace(0, 1, LUT_N)
-    levels = np.linspace(0.15, 0.9, n_layers)
+    levels = np.linspace(level_range[0], level_range[1], n_layers)
     rgb = np.zeros((LUT_N, 3), dtype=np.float32)
     sigma = np.zeros(LUT_N, dtype=np.float32)
     cm = matplotlib.colormaps[cmap]
     for lvl in levels:
-        layer_sigma = alpha_scale * np.exp(-0.5 * ((x - lvl) / width) ** 2)
+        layer_alpha = alpha_scale * (max(lvl, 0.0) ** level_gamma)
+        layer_sigma = layer_alpha * np.exp(-0.5 * ((x - lvl) / width) ** 2)
         color = np.array(cm(lvl)[:3], dtype=np.float32)
         w = layer_sigma / np.clip(sigma + layer_sigma, 1e-12, None)
         rgb = rgb * (1 - w[:, None]) + color[None, :] * w[:, None]
