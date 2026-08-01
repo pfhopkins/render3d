@@ -102,7 +102,16 @@ does before guessing at values.
    -- a since-fixed DEFAULT (changed to 0.0 because an unconditional
    ambient fill washes out true empty space elsewhere) that is still a
    perfectly legitimate explicit non-default STYLE choice here, not a bug
-   to silently reintroduce as a default::
+   to silently reintroduce as a default. **Re-verified 2026-08-01 after
+   fixing a real mitsuba orientation bug** (mitsuba's own output was
+   flipped both vertically and horizontally relative to raymarch/a raw
+   particle scatter -- see mitsuba_backend.py's render_mitsuba docstring;
+   this example's parameters didn't need to change, but the render is now
+   actually correctly oriented rather than coincidentally close-looking).
+   Note the reference file itself lives in a folder named
+   `012_pre_axis_fix_MISALIGNED` -- an EARLIER session's axis bug (medium
+   vs. point-light permutation, unrelated to this session's fix), so treat
+   it as a style reference, not a pixel-exact spatial ground truth::
 
     render_snapshot(SNAP, field="Density", style="cloud", backend="mitsuba",
                      orientation="edgeon", fov=5000.0, res=128, pixels=512,
