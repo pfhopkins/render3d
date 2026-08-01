@@ -49,17 +49,24 @@ does before guessing at values.
     # cheap once the cube is cached (repeat calls with the same
     # snapshot/field/fov/res/center/orientation hit the disk cube cache).
 
-2a. Same style, raising `low_pct` further (97 instead of the 50 default) --
-    Phil specifically praised this range in an earlier session ("clean,
-    legible nested translucent isosurface contours... visible spiral
-    structure") and it was re-verified this session: distinct, separated
-    clumps with a bright core, rather than 2's more filled-in look.
-    Whether 2 or 2a reads better depends on the snapshot/FOV -- both are
-    real starting points, not a "correct vs. wrong" pair::
+2a. Same style, raising `low_pct` further and using more/narrower layers --
+    matched directly (side-by-side, not from memory) against the specific
+    render Phil called out as looking genuinely good in an earlier session
+    (`tests/gallery/archive/020_item2_item3_verification_done/
+    item3_shells_fov5000_faceon_plain.png`): fine-threaded nested-contour
+    texture with a dark, internally-structured core (NOT a single flat
+    bright blob -- a first attempt at just raising low_pct alone produced
+    exactly that flat-blob failure, fixed by ALSO widening `high_pct`
+    enough that the innermost cells don't all clip to one top-of-range
+    color, and lowering `alpha_scale`/adding more, narrower layers so nested
+    structure stays visible in the dense interior instead of saturating)::
 
     render_snapshot(SNAP, field="Density", style="shells", orientation="faceon",
-                     fov=5000.0, res=256, pixels=512, low_pct=97.0,
+                     fov=5000.0, res=256, pixels=768, low_pct=97.5, high_pct=99.995,
+                     level_gamma=1.0, alpha_scale=0.02, n_layers=8, width=0.015,
                      fname="shells_highpct.png")
+    # `pixels=768` matters here too -- this is a genuinely denser/finer-grained
+    # look than 2's pixels=512, not just a percentile difference.
 
 3. Idealized test-problem snapshots (sedov, sbcluster, ...) -- these often
    have a large near-uniform AMBIENT background filling most of the box
@@ -82,32 +89,41 @@ does before guessing at values.
    real light source -- Phil's own prior-session note called the central
    emissive-source look "the most visually successful option tried" among
    several lighting choices (visible self-shadowing, a real bright core,
-   sparkling highlights on dense clumps). A first attempt this session at
-   `central_source_radiance=50` was "just a hot spot" (Phil's own
-   assessment) -- radiance needs to be pushed much higher (and an explicit
-   `central_source_radius` set) before the surrounding medium visibly
-   catches the light rather than the source just reading as a lone dot;
-   re-verified with the values below (real glowing core + illuminated
-   haze, not a bare point)::
+   sparkling highlights on dense clumps). Matched directly against the
+   actual referenced image (`tests/gallery/archive/
+   012_pre_axis_fix_MISALIGNED/lighting_B_central_source_plain.png`), not
+   from memory -- and a first attempt at this doing exactly that (checking
+   from memory/description alone: face-on, black background,
+   `central_source_radiance=50`) was WRONG on every visible axis: that
+   reference is edge-on, has a visibly GRAY (not black) background with
+   wide diffuse haze filling most of the frame, and `radiance=50` alone
+   read as "just a hot spot," not a glowing core with illuminated
+   surroundings. The gray background traces back to `ambient_radiance=1.0`
+   -- a since-fixed DEFAULT (changed to 0.0 because an unconditional
+   ambient fill washes out true empty space elsewhere) that is still a
+   perfectly legitimate explicit non-default STYLE choice here, not a bug
+   to silently reintroduce as a default::
 
     render_snapshot(SNAP, field="Density", style="cloud", backend="mitsuba",
-                     orientation="faceon", fov=5000.0, res=128, pixels=512,
+                     orientation="edgeon", fov=5000.0, res=128, pixels=512,
                      central_source_radiance=2000.0, central_source_radius=100.0,
-                     spp=64, fname="mitsuba_central_source.png")
+                     ambient_radiance=1.0, spp=64, fname="mitsuba_central_source.png")
     # other lighting options: directional_irradiance=, particle_light_n=
     # (embed a weighted subsample of gas particles as small lights),
     # envmap_path= (HDRI backdrop) -- see mitsuba_backend.py.
 
-4a. Same central-source setup, `phase_g=0.85` (forward-scattering
-    anisotropy) on top -- another Phil-praised combination from an earlier
-    session ("by far the most dramatic result -- much darker background,
-    tightly concentrated glowing core, strong point highlights... more
-    '3D-popping'"), re-verified this session::
+4a. Same setup, `phase_g=0.85` (forward-scattering anisotropy) on top --
+    another Phil-praised combination from an earlier session ("by far the
+    most dramatic result -- much darker background, tightly concentrated
+    glowing core, strong point highlights... more '3D-popping'"), matched
+    directly against `tests/gallery/archive/012_pre_axis_fix_MISALIGNED/
+    texture_C_forward_scatter_plain.png`::
 
     render_snapshot(SNAP, field="Density", style="cloud", backend="mitsuba",
-                     orientation="faceon", fov=5000.0, res=128, pixels=512,
+                     orientation="edgeon", fov=5000.0, res=128, pixels=512,
                      central_source_radiance=2000.0, central_source_radius=100.0,
-                     phase_g=0.85, spp=64, fname="mitsuba_forward_scatter.png")
+                     ambient_radiance=1.0, phase_g=0.85, spp=64,
+                     fname="mitsuba_forward_scatter.png")
     # albedo_scale= (push toward absorption vs. multi-scattering) and
     # max_depth= (fewer bounces = sharper) are the other texture knobs from
     # the same round -- see mitsuba_backend.py.
@@ -117,13 +133,25 @@ does before guessing at values.
    shells.py's module docstring). A single HIGH-threshold translucent shell
    is a Phil-praised way to isolate just the densest clumps without the
    diffuse envelope cluttering the view ("a clean, legible way to show just
-   the densest clumps"), re-verified this session::
+   the densest clumps"). Matched against `tests/gallery/archive/
+   014_fov_scout_and_pre_disk_iteration/wrap_C_highthresh_translucent_plain.png`
+   -- a first attempt (tan/beige color, one big connected translucent mass
+   filling the frame) looked NOTHING like that reference (deep saturated
+   red, several separated rounded lobes with visible gaps and 3D shading,
+   compact in frame); closer after raising `mesh_shell_level_pct` well
+   past 95 (95 alone still traces a single connected surface -- only a
+   higher, more selective threshold isolates individual dense clumps into
+   separate lobes), shrinking `fov`, and switching to a deep red
+   `mesh_shell_color`. Still not a pixel-perfect match (the reference's
+   lobes are more distinctly separated) -- a real, closer starting point
+   to keep tuning from, not a final answer::
 
     render_snapshot(SNAP, field="Density", backend="mitsuba", style="cloud",
-                     orientation="faceon", fov=5000.0, res=128, pixels=512,
-                     mesh_shell_field=True, mesh_shell_level_pct=95.0,
-                     mesh_shell_opacity=0.4, sigma_scale=0.05,
-                     directional_irradiance=3.0, spp=48,
+                     orientation="faceon", fov=1200.0, res=128, pixels=512,
+                     mesh_shell_field=True, mesh_shell_level_pct=99.3,
+                     mesh_shell_opacity=0.9, mesh_shell_color=(0.9, 0.15, 0.05),
+                     mesh_shell_emissive=0.3, sigma_scale=0.02,
+                     directional_irradiance=6.0, spp=48,
                      fname="mesh_shell.png")
     # mesh_shell_n_layers>1 + mesh_shell_level_pcts=(60,80,95) gives nested
     # shells instead of one surface. sigma_scale<1 suppresses the
