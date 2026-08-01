@@ -49,6 +49,18 @@ does before guessing at values.
     # cheap once the cube is cached (repeat calls with the same
     # snapshot/field/fov/res/center/orientation hit the disk cube cache).
 
+2a. Same style, raising `low_pct` further (97 instead of the 50 default) --
+    Phil specifically praised this range in an earlier session ("clean,
+    legible nested translucent isosurface contours... visible spiral
+    structure") and it was re-verified this session: distinct, separated
+    clumps with a bright core, rather than 2's more filled-in look.
+    Whether 2 or 2a reads better depends on the snapshot/FOV -- both are
+    real starting points, not a "correct vs. wrong" pair::
+
+    render_snapshot(SNAP, field="Density", style="shells", orientation="faceon",
+                     fov=5000.0, res=256, pixels=512, low_pct=97.0,
+                     fname="shells_highpct.png")
+
 3. Idealized test-problem snapshots (sedov, sbcluster, ...) -- these often
    have a large near-uniform AMBIENT background filling most of the box
    (verified directly on sedov: density is flat to <0.01 dex from the 30th
@@ -69,25 +81,48 @@ does before guessing at values.
 4. Mitsuba, a genuinely lit (not self-emissive) scattering medium plus a
    real light source -- Phil's own prior-session note called the central
    emissive-source look "the most visually successful option tried" among
-   several lighting choices; starting point to tune from::
+   several lighting choices (visible self-shadowing, a real bright core,
+   sparkling highlights on dense clumps). A first attempt this session at
+   `central_source_radiance=50` was "just a hot spot" (Phil's own
+   assessment) -- radiance needs to be pushed much higher (and an explicit
+   `central_source_radius` set) before the surrounding medium visibly
+   catches the light rather than the source just reading as a lone dot;
+   re-verified with the values below (real glowing core + illuminated
+   haze, not a bare point)::
 
     render_snapshot(SNAP, field="Density", style="cloud", backend="mitsuba",
                      orientation="faceon", fov=5000.0, res=128, pixels=512,
-                     central_source_radiance=50.0, spp=64,
-                     fname="mitsuba_central_source.png")
+                     central_source_radiance=2000.0, central_source_radius=100.0,
+                     spp=64, fname="mitsuba_central_source.png")
     # other lighting options: directional_irradiance=, particle_light_n=
     # (embed a weighted subsample of gas particles as small lights),
-    # envmap_path= (HDRI backdrop) -- see mitsuba_backend.py. Texture knobs:
-    # phase_g= (forward-scattering anisotropy), albedo_scale=, max_depth=.
+    # envmap_path= (HDRI backdrop) -- see mitsuba_backend.py.
+
+4a. Same central-source setup, `phase_g=0.85` (forward-scattering
+    anisotropy) on top -- another Phil-praised combination from an earlier
+    session ("by far the most dramatic result -- much darker background,
+    tightly concentrated glowing core, strong point highlights... more
+    '3D-popping'"), re-verified this session::
+
+    render_snapshot(SNAP, field="Density", style="cloud", backend="mitsuba",
+                     orientation="faceon", fov=5000.0, res=128, pixels=512,
+                     central_source_radiance=2000.0, central_source_radius=100.0,
+                     phase_g=0.85, spp=64, fname="mitsuba_forward_scatter.png")
+    # albedo_scale= (push toward absorption vs. multi-scattering) and
+    # max_depth= (fewer bounces = sharper) are the other texture knobs from
+    # the same round -- see mitsuba_backend.py.
 
 5. Real solid/translucent isosurface mesh (mitsuba only -- genuinely
    different from style='shells', which is a TF trick, not geometry; see
-   shells.py's module docstring)::
+   shells.py's module docstring). A single HIGH-threshold translucent shell
+   is a Phil-praised way to isolate just the densest clumps without the
+   diffuse envelope cluttering the view ("a clean, legible way to show just
+   the densest clumps"), re-verified this session::
 
     render_snapshot(SNAP, field="Density", backend="mitsuba", style="cloud",
                      orientation="faceon", fov=5000.0, res=128, pixels=512,
                      mesh_shell_field=True, mesh_shell_level_pct=95.0,
-                     mesh_shell_opacity=0.5, sigma_scale=0.05,
+                     mesh_shell_opacity=0.4, sigma_scale=0.05,
                      directional_irradiance=3.0, spp=48,
                      fname="mesh_shell.png")
     # mesh_shell_n_layers>1 + mesh_shell_level_pcts=(60,80,95) gives nested
