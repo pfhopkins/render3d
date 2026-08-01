@@ -83,12 +83,28 @@ def _march(log_cube, ao_cube, res, size, pixels, step_ds, step_frac, lut, lut_vm
     n_steps = int(size / step_ds) + 1
     eps = 0.5 * cell
 
+    # Real bug fixed 2026-08-01, found by Phil directly comparing rendered
+    # edge-on images against a raw particle scatter plot (ground truth):
+    # this loop used to assign `i` (the array's first/ROW axis) to physical
+    # x and `j` (second/COLUMN axis) to physical y. output.py displays the
+    # final image via `imshow(image, origin="lower")`, where array axis 0
+    # is the VERTICAL display axis and axis 1 is HORIZONTAL -- so with the
+    # old assignment, physical x ended up plotted vertically and y
+    # horizontally, a 90-degree-equivalent transposition. Confirmed via a
+    # synthetic single-axis-perturbation test (an extra clump at y=+3 with
+    # nothing else asymmetric): the perturbation's image-space signal
+    # landed almost entirely on the COLUMN axis (old code), not the row
+    # axis. Fixed by swapping which loop variable produces x vs y, so rows
+    # now carry y (increasing row = increasing y = "up" under
+    # origin="lower") and columns carry x (increasing column = increasing
+    # x = "right") -- the standard convention, and the one splat.py and
+    # mitsuba_backend.py were separately fixed to match in the same pass.
     for i in prange(pixels):
-        x = -half + (i + 0.5) * pixel_size
-        gx = (x + half) / cell - 0.5
+        y = -half + (i + 0.5) * pixel_size
+        gy = (y + half) / cell - 0.5
         for j in range(pixels):
-            y = -half + (j + 0.5) * pixel_size
-            gy = (y + half) / cell - 0.5
+            x = -half + (j + 0.5) * pixel_size
+            gx = (x + half) / cell - 0.5
 
             T = 1.0
             Cr = 0.0

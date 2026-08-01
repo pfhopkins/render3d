@@ -556,6 +556,37 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
     scene = mi.load_dict(scene_dict)
     image = mi.render(scene, spp=spp)
     arr = np.array(image, dtype=np.float32)
+    # Real bug fixed 2026-08-01, found by Phil directly comparing a mitsuba
+    # render against the same field's raymarch render and a raw particle
+    # scatter (ground truth) -- confirmed empirically with a synthetic
+    # single-axis (+y only) perturbation test, not just theorized: mitsuba's
+    # film has row 0 = the TOP of the rendered image (world +y, given this
+    # module's `up=[0,1,0]` camera setup), but output.py always displays via
+    # `imshow(image, origin="lower")`, which puts array row 0 at the BOTTOM
+    # of the plot. Left unflipped, a +y perturbation that mitsuba correctly
+    # rendered near its own row 0 (top of ITS frame) would display near the
+    # BOTTOM of the saved PNG -- a real vertical flip, not a style
+    # difference (this is very likely what Phil described as a mitsuba
+    # render being "flipped vertically" relative to a reference). raymarch/
+    # splat were separately fixed in the same pass so their OWN row 0 is
+    # already "low y" (bottom) -- flipping here makes mitsuba match that
+    # same convention rather than picking an arbitrary third one.
+    #
+    # SECOND, separate real bug found in the same investigation: a clean
+    # visual test (a single compact clump placed at +x only, nothing else
+    # asymmetric) showed the clump on the RIGHT in raymarch (correct) but
+    # the LEFT in mitsuba (`tests/gallery/xcheck_raymarch.png` vs.
+    # `xcheck_mitsuba.png`) -- a genuine horizontal mirror, independent of
+    # the vertical-flip bug above (Mike Grudic's meshoid/this project's own
+    # mitsuba integration has a documented history of axis-order bugs, see
+    # HANDOFF.md's "Real bug #3" for the earlier medium-vs-point-light
+    # permutation fix; this is a different, newly-found one, in the
+    # camera/film convention itself rather than the volume grid). Fixed the
+    # same way: flip the returned array's column axis too, correcting
+    # world x -> image column direction to match raymarch/splat without
+    # having to unpick exactly which part of mitsuba's sensor convention
+    # caused it.
+    arr = arr[::-1, ::-1, :]
     if verbose:
         print(f"mitsuba: done, radiance range [{arr.min():.4g}, {arr.max():.4g}]")
     return arr

@@ -116,8 +116,14 @@ def _composite_samples(log_samples, pixels, n_steps, step_ds, lut, lut_vmin, lut
                     kp1 = k
                     if k < n_steps - 1:
                         kp1 = k + 1
-                    nx = -(log_samples[ip1, j, k] - log_samples[im1, j, k])
-                    ny = -(log_samples[i, jp1, k] - log_samples[i, jm1, k])
+                    # `i` (axis 0) is physical y and `j` (axis 1) is physical
+                    # x after the target_points fix above -- nx/ny must use
+                    # the matching axis or the shading normal gets dotted
+                    # against light_dir's x/y components swapped, which
+                    # would silently rotate the shading relative to the
+                    # actually-requested light direction.
+                    nx = -(log_samples[i, jp1, k] - log_samples[i, jm1, k])
+                    ny = -(log_samples[ip1, j, k] - log_samples[im1, j, k])
                     nz = -(log_samples[i, j, kp1] - log_samples[i, j, km1])
                     nmag = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-12
                     ndotl = (nx * light_dir[0] + ny * light_dir[1] + nz * light_dir[2]) / nmag
@@ -196,7 +202,18 @@ def render_splat(pf: ParticleField, field: str, tf: TransferFunction, size: floa
     xs = -half + (np.arange(pixels) + 0.5) * pixel_size
     zs = -half + (np.arange(n_steps) + 0.5) * step_ds
 
-    X, Y, Z = np.meshgrid(xs, xs, zs, indexing="ij")
+    # Real bug fixed 2026-08-01 (same root cause as raymarch.py's _march,
+    # fixed in the same pass): `np.meshgrid(xs, xs, zs, indexing="ij")`
+    # varies its FIRST returned array along axis 0 (the array's ROW axis
+    # once reshaped to (pixels,pixels,n_steps)) and its SECOND along axis 1
+    # (COLUMN axis). The old code assigned X to the first (row-varying)
+    # array and Y to the second (column-varying) one -- but output.py
+    # displays images via `imshow(image, origin="lower")`, where rows are
+    # the VERTICAL display axis and columns are HORIZONTAL, so physical x
+    # was ending up plotted vertically and y horizontally. Swapped so rows
+    # carry y (increasing row = "up") and columns carry x (increasing
+    # column = "right"), matching the fixed raymarch.py convention.
+    Y, X, Z = np.meshgrid(xs, xs, zs, indexing="ij")
     target_points = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=-1)
 
     if verbose:
