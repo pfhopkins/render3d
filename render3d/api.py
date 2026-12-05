@@ -86,37 +86,39 @@ does before guessing at values.
     # fov or using an axis-aligned orientation is the other way to avoid it).
 
 4. Mitsuba, a genuinely lit (not self-emissive) scattering medium plus a
-   real light source -- Phil's own prior-session note called the central
-   emissive-source look "the most visually successful option tried" among
-   several lighting choices (visible self-shadowing, a real bright core,
-   sparkling highlights on dense clumps). Matched directly against the
-   actual referenced image (`tests/gallery/archive/
-   012_pre_axis_fix_MISALIGNED/lighting_B_central_source_plain.png`), not
-   from memory -- and a first attempt at this doing exactly that (checking
-   from memory/description alone: face-on, black background,
-   `central_source_radiance=50`) was WRONG on every visible axis: that
-   reference is edge-on, has a visibly GRAY (not black) background with
-   wide diffuse haze filling most of the frame, and `radiance=50` alone
-   read as "just a hot spot," not a glowing core with illuminated
-   surroundings. The gray background traces back to `ambient_radiance=1.0`
-   -- a since-fixed DEFAULT (changed to 0.0 because an unconditional
-   ambient fill washes out true empty space elsewhere) that is still a
-   perfectly legitimate explicit non-default STYLE choice here, not a bug
-   to silently reintroduce as a default. **Re-verified 2026-08-01 after
-   fixing a real mitsuba orientation bug** (mitsuba's own output was
-   flipped both vertically and horizontally relative to raymarch/a raw
-   particle scatter -- see mitsuba_backend.py's render_mitsuba docstring;
-   this example's parameters didn't need to change, but the render is now
-   actually correctly oriented rather than coincidentally close-looking).
-   Note the reference file itself lives in a folder named
-   `012_pre_axis_fix_MISALIGNED` -- an EARLIER session's axis bug (medium
-   vs. point-light permutation, unrelated to this session's fix), so treat
-   it as a style reference, not a pixel-exact spatial ground truth::
+   real light source -- **Phil-CONFIRMED good, 2026-08-01** ("GREAT... close
+   enough to lock those as the 'good' demo parameters"), matched one
+   parameter at a time against the actual reference file
+   (`tests/gallery/archive/012_pre_axis_fix_MISALIGNED/
+   texture_B_low_albedo_harder_plain.png` -- NOT `lighting_B_central_source`,
+   an earlier session's wrong-file guess that was explicitly corrected).
+   Two real, non-obvious things made the difference, beyond just
+   `albedo_scale=0.3` (the one knob the filename itself documents):
+   (a) `ambient_radiance=1.0` -- current code's real default is 0.0 (a
+   deliberate, correct fix elsewhere: unconditional ambient fill washes out
+   true empty space), but that means a "no lighting args" mitsuba call is
+   literally BLACK -- there is no self-emission in this medium (see
+   mitsuba_backend.py's module docstring) and nothing else was illuminating
+   it. `ambient_radiance=1.0` is not a stray tuning value, it's the minimum
+   needed for the scene to be lit at all with this preset; (b)
+   `sigma_scale=0.4` -- default (1.0) opacity integrated over this cloud's
+   full physical depth was too optically thick: dense INTERIOR structure
+   was correctly lit but invisible, buried under a diffuse outer envelope
+   that alone accumulated enough optical depth to read as opaque. Lowering
+   sigma_scale (not albedo_scale, not the TF's own low_pct/gamma -- those
+   were tried first and didn't fix it) let light reach through the envelope
+   into the interior. `cmap="hot"` (matplotlib's actual built-in black/red/
+   yellow/white ramp) matters too -- `inferno`'s dark-purple low end doesn't
+   match this reference at all, and neither does either vendored Hopkins
+   `heat_*` map (tried and rejected first, per Phil: "the red one also
+   clearly used a map like 'hot' in the original... if we're trying to
+   reproduce, use the one we used before")::
 
     render_snapshot(SNAP, field="Density", style="cloud", backend="mitsuba",
                      orientation="edgeon", fov=5000.0, res=128, pixels=512,
                      central_source_radiance=2000.0, central_source_radius=100.0,
-                     ambient_radiance=1.0, spp=64, fname="mitsuba_central_source.png")
+                     ambient_radiance=1.0, albedo_scale=0.3, sigma_scale=0.4,
+                     cmap="hot", spp=64, fname="mitsuba_central_source.png")
     # other lighting options: directional_irradiance=, particle_light_n=
     # (embed a weighted subsample of gas particles as small lights),
     # envmap_path= (HDRI backdrop) -- see mitsuba_backend.py.
@@ -136,6 +138,28 @@ does before guessing at values.
     # albedo_scale= (push toward absorption vs. multi-scattering) and
     # max_depth= (fewer bounces = sharper) are the other texture knobs from
     # the same round -- see mitsuba_backend.py.
+
+4b. Mitsuba `style='phase'` (two-field: opacity from Density, hue from
+    Temperature) -- **Phil-CONFIRMED good, 2026-08-01**, matched against
+    `tests/gallery/archive/011_mitsuba_unreadable_labels/
+    phase5_mitsuba_phase.png`. Same root cause as example 4's initial black
+    render: with NO light source at all (current `ambient_radiance` default
+    is 0.0, and this medium has no self-emission -- see mitsuba_backend.py's
+    module docstring), the image is literally black, not just dim.
+    `ambient_radiance=1.0` alone (no `sigma_scale`/`albedo_scale` needed
+    here -- Phil explicitly preferred the un-thinned version for THIS style,
+    unlike example 4's `style='cloud'` case) reproduces the reference's
+    navy-blue puffy cloud texture and warm-white background closely. The
+    two_field TF's default `color_cmap='RdYlBu_r'` was already right --
+    Phil: "the colormap for the blue temp/phase clouds look good," no
+    change needed there::
+
+    render_snapshot(SNAP, field="Density", color_field="Temperature", style="phase",
+                     backend="mitsuba", orientation="edgeon", fov=7000.0,
+                     ambient_radiance=1.0, fname="mitsuba_phase.png")
+    # fov=7000 (vs. the reference's possibly-wider framing, not fully
+    # matched -- Phil: "good, move on") shows the full cloud with a little
+    # headroom; res/pixels/spp left at render_snapshot's own defaults.
 
 5. Real solid/translucent isosurface mesh (mitsuba only -- genuinely
    different from style='shells', which is a TF trick, not geometry; see

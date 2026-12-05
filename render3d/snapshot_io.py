@@ -839,7 +839,7 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
     position-warp implementation would silently reintroduce a confirmed
     geometric artifact, not just a rough edge.
     """
-    if orientation in CYLINDRICAL_ORIENTATIONS:
+    if isinstance(orientation, str) and orientation in CYLINDRICAL_ORIENTATIONS:
         raise NotImplementedError(
             f"orientation={orientation!r} is disabled (2026-07-31). The "
             "position-warp implementation (_cylindrical_unwrap) was confirmed, "
@@ -933,7 +933,7 @@ def load_particles(source, snum=0, ptype=0, fields=None, center="auto", orientat
     else:
         keep = None
 
-    if orientation in CYLINDRICAL_ORIENTATIONS:
+    if isinstance(orientation, str) and orientation in CYLINDRICAL_ORIENTATIONS:
         # Nonlinear "unwrap" applied to POSITIONS ONLY, after rcut clipping
         # (rcut is a physical bounding-sphere cut in the linear rotated
         # frame, not a display-space one -- see _cylindrical_unwrap's
