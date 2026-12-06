@@ -117,8 +117,11 @@ def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto
         if scalebar:
             _draw_scalebar(ax, w, h, **scalebar)
         if panel_label:
-            ax.text(0.03, 0.95, panel_label, transform=ax.transAxes, color="white",
-                    fontsize=10, fontweight="bold", va="top", ha="left", clip_on=True,
+            # Scale font size with figure width so labels never clip at 512px
+            # (old fixed fontsize=10 on a 2.56" canvas overflowed on the right).
+            fs = max(6.5, min(11.0, (w / dpi) * 2.6))
+            ax.text(0.03, 0.96, panel_label, transform=ax.transAxes, color="white",
+                    fontsize=fs, fontweight="bold", va="top", ha="left", clip_on=True,
                     path_effects=_TEXT_OUTLINE)
 
         # bbox_inches=None (not 'tight') -- explicitly defers to the rcParam
@@ -144,7 +147,8 @@ def _draw_scalebar(ax, w, h, length_px, label, color="white", y_frac=0.06, x_fra
     bar_h = 0.008 * h
     ax.add_patch(plt.Rectangle((x0, y0), length_px, bar_h, facecolor=color, linewidth=1.2,
                                edgecolor="black" if color != "black" else "white"))
-    ax.text(x0, y0 + bar_h + 0.008 * h, label, color=color, fontsize=11, va="bottom", ha="left", clip_on=True,
+    fs_sb = max(7.0, min(11.0, (w / 200.0) * 2.8))
+    ax.text(x0, y0 + bar_h + 0.008 * h, label, color=color, fontsize=fs_sb, va="bottom", ha="left", clip_on=True,
            path_effects=_TEXT_OUTLINE)
 
 

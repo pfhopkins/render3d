@@ -308,9 +308,12 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                    ambient_radiance: float = 0.0, ambient_color=(1.0, 1.0, 1.0),
                    directional_irradiance: Optional[float] = None, directional_dir=(0.3, -0.5, 1.0),
                    directional_color=(1.0, 1.0, 1.0),
+                   rim_irradiance: Optional[float] = None, rim_dir=(-0.4, 0.5, -0.8),
+                   rim_color=(0.75, 0.85, 1.0),
                    envmap_path: Optional[str] = None, envmap_scale: float = 1.0,
                    central_source_radiance: Optional[float] = None, central_source_pos=(0.0, 0.0, 0.0),
                    central_source_radius: Optional[float] = None, central_source_color=(1.0, 0.9, 0.7),
+                   firefly_clamp: Optional[float] = None,
                    star_pos: Optional[np.ndarray] = None, star_luminosity: Optional[np.ndarray] = None,
                    star_radius: Optional[float] = None, star_color=(1.0, 0.95, 0.8), star_scale: float = 5.0,
                    particle_pos: Optional[np.ndarray] = None, particle_weight: Optional[np.ndarray] = None,
@@ -477,6 +480,13 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
                              "irradiance": {"type": "rgb",
                                             "value": [directional_irradiance * c for c in directional_color]}}
 
+    if rim_irradiance:
+        d = np.asarray(rim_dir, dtype=float)
+        d = d / np.linalg.norm(d)
+        scene_dict["rim"] = {"type": "directional", "direction": d.tolist(),
+                             "irradiance": {"type": "rgb",
+                                            "value": [rim_irradiance * c for c in rim_color]}}
+
     if central_source_radiance:
         r = central_source_radius if central_source_radius is not None else 0.02 * size
         scene_dict["central_source"] = {
@@ -587,6 +597,15 @@ def render_mitsuba(cube: np.ndarray, tf: TransferFunction, size: float,
     # having to unpick exactly which part of mitsuba's sensor convention
     # caused it.
     arr = arr[::-1, ::-1, :]
+    if firefly_clamp is not None and firefly_clamp > 1.0:
+        from scipy.ndimage import median_filter
+        lum = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+        med_lum = median_filter(lum, size=3)
+        spikes = lum > (firefly_clamp * np.maximum(med_lum, 1e-6))
+        if np.any(spikes):
+            for c in range(3):
+                med_c = median_filter(arr[..., c], size=3)
+                arr[..., c] = np.where(spikes, med_c, arr[..., c])
     if verbose:
         print(f"mitsuba: done, radiance range [{arr.min():.4g}, {arr.max():.4g}]")
     return arr

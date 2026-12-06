@@ -70,9 +70,17 @@ def volume_weights(mass: np.ndarray, density: np.ndarray) -> np.ndarray:
     return mass / np.clip(density, 1e-300, None)
 
 
-def auto_log_range(cube: np.ndarray, low_pct=1.0, high_pct=99.9, weights: Optional[np.ndarray] = None):
+def auto_log_range(cube: np.ndarray, low_pct=1.0, high_pct=99.9, weights: Optional[np.ndarray] = None,
+                   dynamic_range: Optional[float] = None):
     """Percentile-based auto-scaling over nonzero finite voxels/samples
     (design doc D8).
+
+    `dynamic_range` (optional float, in dex — e.g. `dynamic_range=4.0`):
+    anchors `hi` at `high_pct` (typically 99.995–99.999 so the true dense disk/
+    cores are NOT truncated!) and sets `lo = hi - dynamic_range`. This mirrors
+    `pfh_python`'s `set_dynrng` idiom and avoids the 3D volume-percentile trap
+    where 99.9% of voxels sit in tenuous outer atmosphere and drown out a thin
+    high-density disk occupying <0.1% of the cube volume.
 
     `weights`: [PHIL, 2026-07-30] REQUIRED (not optional in practice) when
     `cube` is a flat array of PARTICLE-level values rather than a uniform
@@ -103,20 +111,23 @@ def auto_log_range(cube: np.ndarray, low_pct=1.0, high_pct=99.9, weights: Option
         lo, hi = _weighted_percentile(logv, w, [low_pct, high_pct])
     else:
         lo, hi = np.percentile(logv, [low_pct, high_pct])
+    if dynamic_range is not None and dynamic_range > 0:
+        lo = hi - float(dynamic_range)
     if hi <= lo:
         hi = lo + 1.0
     return float(lo), float(hi)
 
 
 def _sample_cmap(cmap, n=LUT_N):
-    cm = matplotlib.colormaps[cmap] if isinstance(cmap, str) else cmap
+    cm = matplotlib.colormaps[cmap] if isinstance(cmap, str) else cmap if isinstance(cmap, str) else cmap
     x = np.linspace(0, 1, n)
     return cm(x)[:, :3].astype(np.float32)
 
 
 def cloud(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Optional[np.ndarray] = None,
           cmap: str = "inferno", alpha_scale: float = 1.0, gamma: float = 3.0,
-          low_pct=50.0, high_pct=99.9, weights: Optional[np.ndarray] = None) -> TransferFunction:
+          low_pct=50.0, high_pct=99.9, weights: Optional[np.ndarray] = None,
+          dynamic_range: Optional[float] = None) -> TransferFunction:
     """Monotone opacity sigma ~ ((s-vmin)/(vmax-vmin))^gamma, colored by cmap:
     the 'glowing translucent smoke' preset.
 
@@ -134,7 +145,7 @@ def cloud(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Opti
     the densely-resolved center and can leave most of the image below vmin.
     """
     if vmin is None or vmax is None:
-        auto_lo, auto_hi = auto_log_range(cube, low_pct, high_pct, weights=weights) if cube is not None else (0.0, 1.0)
+        auto_lo, auto_hi = auto_log_range(cube, low_pct, high_pct, weights=weights, dynamic_range=dynamic_range) if cube is not None else (0.0, 1.0)
         vmin = auto_lo if vmin is None else vmin
         vmax = auto_hi if vmax is None else vmax
 
@@ -181,7 +192,8 @@ def shells(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Opt
            cmap: str = "inferno", n_layers: int = 5, width: float = 0.02,
            alpha_scale: float = 0.06, low_pct=50.0, high_pct=99.995,
            level_gamma: float = 2.0, level_range=(0.05, 0.98),
-           weights: Optional[np.ndarray] = None) -> TransferFunction:
+           weights: Optional[np.ndarray] = None, dynamic_range: Optional[float] = None,
+           levels: Optional[list] = None, alphas: Optional[list] = None) -> TransferFunction:
     """Sum of narrow log-spaced Gaussian opacity layers, colormap-sampled at
     each layer's level: nested translucent isosurfaces (yt tf.add_layers
     equivalent). This is the 'iso-contours with translucency' preset.
@@ -228,19 +240,27 @@ def shells(vmin: Optional[float] = None, vmax: Optional[float] = None, cube: Opt
        self-limiting via level_gamma rather than needing to stay high to
        avoid visual clutter."""
     if vmin is None or vmax is None:
-        auto_lo, auto_hi = auto_log_range(cube, low_pct, high_pct, weights=weights) if cube is not None else (0.0, 1.0)
+        auto_lo, auto_hi = auto_log_range(cube, low_pct, high_pct, weights=weights, dynamic_range=dynamic_range) if cube is not None else (0.0, 1.0)
         vmin = auto_lo if vmin is None else vmin
         vmax = auto_hi if vmax is None else vmax
 
     x = np.linspace(0, 1, LUT_N)
-    levels = np.linspace(level_range[0], level_range[1], n_layers)
+    if levels is None:
+        frac_levels = np.linspace(level_range[0], level_range[1], n_layers)
+    else:
+        lvl_arr = np.asarray(levels, dtype=float)
+        # If any value is outside [0, 1], interpret as physical log10(field) levels
+        if np.any((lvl_arr < 0.0) | (lvl_arr > 1.0)):
+            frac_levels = np.clip((lvl_arr - vmin) / max(vmax - vmin, 1e-30), 0.0, 1.0)
+        else:
+            frac_levels = lvl_arr
     rgb = np.zeros((LUT_N, 3), dtype=np.float32)
     sigma = np.zeros(LUT_N, dtype=np.float32)
-    cm = matplotlib.colormaps[cmap]
-    for lvl in levels:
-        layer_alpha = alpha_scale * (max(lvl, 0.0) ** level_gamma)
+    cm = matplotlib.colormaps[cmap] if isinstance(cmap, str) else cmap
+    for i_l, lvl in enumerate(frac_levels):
+        layer_alpha = float(alphas[i_l]) if alphas is not None else alpha_scale * (max(float(lvl), 0.0) ** level_gamma)
         layer_sigma = layer_alpha * np.exp(-0.5 * ((x - lvl) / width) ** 2)
-        color = np.array(cm(lvl)[:3], dtype=np.float32)
+        color = np.array(cm(float(lvl))[:3], dtype=np.float32)
         w = layer_sigma / np.clip(sigma + layer_sigma, 1e-12, None)
         rgb = rgb * (1 - w[:, None]) + color[None, :] * w[:, None]
         sigma += layer_sigma
@@ -253,7 +273,8 @@ def two_field(opacity_cube: np.ndarray, color_cube: np.ndarray,
              color_vmin: Optional[float] = None, color_vmax: Optional[float] = None,
              opacity_low_pct=50.0, opacity_high_pct=99.9, color_low_pct=1.0, color_high_pct=99.0,
              opacity_weights: Optional[np.ndarray] = None, color_weights: Optional[np.ndarray] = None,
-             color_cmap: str = "RdYlBu_r", alpha_scale: float = 1.0, gamma: float = 3.0) -> TransferFunction:
+             color_cmap: str = "RdYlBu_r", alpha_scale: float = 1.0, gamma: float = 3.0,
+             dynamic_range: Optional[float] = None) -> TransferFunction:
     """Opacity (structure/brightness) from `opacity_cube` (e.g. Density),
     hue from `color_cube` (e.g. Temperature, |B|, v_rad, Mach number --
     anything) -- design doc's direct answer to "color showing temperature
@@ -274,7 +295,8 @@ def two_field(opacity_cube: np.ndarray, color_cube: np.ndarray,
     through `color_lut` -- see TransferFunction.is_two_field().
     """
     if opacity_vmin is None or opacity_vmax is None:
-        auto_lo, auto_hi = auto_log_range(opacity_cube, opacity_low_pct, opacity_high_pct, weights=opacity_weights)
+        auto_lo, auto_hi = auto_log_range(opacity_cube, opacity_low_pct, opacity_high_pct,
+                                          weights=opacity_weights, dynamic_range=dynamic_range)
         opacity_vmin = auto_lo if opacity_vmin is None else opacity_vmin
         opacity_vmax = auto_hi if opacity_vmax is None else opacity_vmax
     if color_vmin is None or color_vmax is None:

@@ -95,6 +95,14 @@ EXTRA_PRESET_CMAPS = {
     "ember": mcolors.LinearSegmentedColormap.from_list(
         "ember", ["#000000", "#3a0000", "#8f1c00", "#e35a00", "#ffb347", "#ffffff"]
     ),
+    "shells_navy_cyan_gold": mcolors.LinearSegmentedColormap.from_list(
+        "shells_navy_cyan_gold",
+        [(0.00, "#050d24"), (0.28, "#0e3b6e"), (0.56, "#1ca3c4"), (0.80, "#f2b84b"), (1.00, "#fff5cc")],
+    ),
+    "shells_hybrid": mcolors.LinearSegmentedColormap.from_list(
+        "shells_hybrid",
+        [(0.00, "#07081c"), (0.25, "#261b6b"), (0.50, "#1c8eb8"), (0.76, "#e86a2c"), (0.92, "#ffcf56"), (1.00, "#ffffff")],
+    ),
     "xray": "bone",
 }
 for _name, _cmap in EXTRA_PRESET_CMAPS.items():
