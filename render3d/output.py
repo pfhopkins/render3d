@@ -65,7 +65,8 @@ def stretch_to_uint8(image: np.ndarray, mode: str = "arcsinh", scale="auto",
 def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto",
                scalebar: Optional[dict] = None, panel_label: Optional[str] = None,
                background: str = "black", dpi: int = 200, also_save_plain: bool = True,
-               plain_suffix: str = "_plain"):
+               plain_suffix: str = "_plain", beta: float = 5.0,
+               auto_percentile: float = 99.5):
     """Save a float RGBA render array to `fname` (PNG/JPG/PDF), with an
     optional zoompic-style scale bar and panel label drawn on top.
 
@@ -97,7 +98,8 @@ def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto
     always exactly (w,h) pixels; label font sizes below are chosen to
     actually fit within that width for a typical label, not just avoid the
     canvas-growing symptom."""
-    rgb8 = stretch_to_uint8(image, mode=mode, scale=scale)
+    rgb8 = stretch_to_uint8(image, mode=mode, scale=scale, beta=beta,
+                            auto_percentile=auto_percentile)
     h, w = rgb8.shape[:2]
 
     if also_save_plain and (scalebar or panel_label):
