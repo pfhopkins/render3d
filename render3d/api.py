@@ -211,10 +211,11 @@ from meshoid import Meshoid
 from .snapshot_io import load_particles, ParticleField
 from .gridding import grid_field, _fix_boxsize
 from . import transfer
-from .raymarch import render_volume
+from .raymarch import render_volume, render_volume_lit
 from .splat import render_splat
 from . import output
 from . import cmaps
+from . import styles as _styles
 from . import fieldlines as _fieldlines
 from . import sprites as _sprites
 
@@ -350,6 +351,158 @@ def _load_mitsuba_star_and_particle_lights(source, snum, ptype, center, orientat
     return star_pos, star_lum, particle_pos, particle_weight
 
 
+def _apply_tilt(pf: ParticleField, tilt_deg: float) -> ParticleField:
+    """Apply an additional pitch rotation around the horizontal x-axis (in degrees)
+    so oblique views (e.g. tilt_deg=24.0) grid directly without post-grid blur."""
+    if not tilt_deg or abs(float(tilt_deg)) < 1.0e-6:
+        return pf
+    th = np.deg2rad(float(tilt_deg))
+    c, s = float(np.cos(th)), float(np.sin(th))
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+    new_pos = (pf.pos @ Rx.T).astype(pf.pos.dtype)
+    new_fields = {
+        k: ((v @ Rx.T).astype(v.dtype) if isinstance(v, np.ndarray) and v.ndim == 2 and v.shape[1] == 3 else v)
+        for k, v in pf.fields.items()
+    }
+    new_meta = dict(pf.meta)
+    if "rotation" in new_meta and new_meta["rotation"] is not None:
+        new_meta["rotation"] = Rx @ np.asarray(new_meta["rotation"], dtype=np.float64)
+    new_meta["orientation"] = f"{pf.meta.get('orientation', 'custom')}_tilt{float(tilt_deg):g}"
+    return ParticleField(pos=new_pos, mass=pf.mass, hsml=pf.hsml, fields=new_fields, meta=new_meta)
+
+
+def _render_preset(preset, source, snum, field, ptype, color_field, center, orientation,
+                   view_dir, up, tilt_deg, fov, pixels, res, supersample, cmap, color_cmap,
+                   des_ngb, background, periodic, fname, scalebar, panel_label,
+                   return_scene, verbose, overrides):
+    """Execute one of the settled production presets in render3d.styles.PRESETS."""
+    if preset not in _styles.PRESETS:
+        raise ValueError(f"Unknown preset '{preset}'. Available presets: {_styles.list_presets()}")
+    cfg = dict(_styles.PRESETS[preset])
+    engine = cfg.pop("engine")
+    stretch_mode = cfg.pop("stretch_mode", "linear")
+    stretch_beta = cfg.pop("stretch_beta", 5.0)
+    preset_tilt = cfg.pop("tilt_deg", 0.0)
+    eff_tilt = float(tilt_deg) if tilt_deg is not None else float(preset_tilt)
+    eff_pixels = int(pixels) if pixels is not None else int(cfg.pop("pixels", 1024))
+    cfg.pop("pixels", None)
+    eff_color_field = color_field if color_field is not None else cfg.pop("color_field", None)
+    cfg.pop("color_field", None)
+    # Apply explicit caller overrides on top of preset defaults
+    cfg.update(overrides)
+    if cmap is not None:
+        cfg["cmap"] = cmap
+    if color_cmap != "RdYlBu_r":
+        cfg["color_cmap"] = color_cmap
+
+    fields = [field] + ([eff_color_field] if eff_color_field else [])
+    pf = load_particles(source, snum=snum, ptype=ptype, fields=fields, center=center,
+                        orientation=orientation, view_dir=view_dir, up=up, periodic=periodic,
+                        rcut=(3 * fov if fov else None), verbose=verbose)
+    if fov is None:
+        fov = _auto_fov(pf)
+    pf = _apply_tilt(pf, eff_tilt)
+
+    cube = grid_field(pf, field, res=res, size=fov, center=(0, 0, 0), des_ngb=des_ngb, verbose=verbose)
+    color_cube = None
+    if eff_color_field:
+        color_cube = grid_field(pf, eff_color_field, res=res, size=fov, center=(0, 0, 0),
+                                des_ngb=des_ngb, verbose=verbose)
+
+    scene = dict(pf=pf, cube=cube, color_cube=color_cube, fov=fov, preset=preset)
+
+    if engine == "spectral_rt":
+        image = _styles.render_spectral_rt(cube, pixels=eff_pixels, **cfg)
+    elif engine == "oblique_relief":
+        image = _styles.render_oblique_relief(cube, pixels=eff_pixels, **cfg)
+    elif engine == "oblique_shells":
+        image = _styles.render_oblique_shells(cube, pixels=eff_pixels, **cfg)
+    elif engine == "solid":
+        from .solid import render_solid_surface
+        iso_offset = cfg.pop("iso_offset_dex", 2.65)
+        iso_val = cfg.pop("iso_value", None)
+        if iso_val is None:
+            pos = cube[np.isfinite(cube) & (cube > 0)]
+            log_max = float(np.log10(np.percentile(pos, 99.999))) if pos.size else 0.0
+            iso_val = log_max - float(iso_offset)
+        cfg.setdefault("glow_cube", cube)
+        cfg.setdefault("supersample", supersample if supersample is not None else 1)
+        image = render_solid_surface(cube, size=fov, iso_value=iso_val, log_space=True,
+                                     pixels=eff_pixels, **cfg)
+    elif engine == "raymarch_lit":
+        tf_style = cfg.pop("style", "shells")
+        tf_keys = ("cmap", "high_pct", "low_pct", "dynamic_range", "n_layers", "width",
+                   "alphas", "levels", "alpha_scale", "gamma", "level_gamma", "level_range")
+        tf_kw = {k: cfg.pop(k) for k in list(cfg) if k in tf_keys}
+        tf = transfer.build(tf_style, cube=cube, **tf_kw)
+        cfg.setdefault("supersample", 1)
+        image = render_volume_lit(cube, tf, size=fov, pixels=eff_pixels, color_cube=color_cube, **cfg)
+        scene["tf"] = tf
+    elif engine == "raymarch":
+        tf_style = cfg.pop("style", "shells")
+        tf_keys = ("cmap", "high_pct", "low_pct", "dynamic_range", "n_layers", "width",
+                   "alphas", "levels", "alpha_scale", "gamma", "level_gamma", "level_range")
+        tf_kw = {k: cfg.pop(k) for k in list(cfg) if k in tf_keys}
+        tf = transfer.build(tf_style, cube=cube, **tf_kw)
+        cfg.setdefault("supersample", 1)
+        image = render_volume(cube, tf, size=fov, pixels=eff_pixels, color_cube=color_cube,
+                              verbose=verbose, **cfg)
+        scene["tf"] = tf
+    elif engine == "mitsuba":
+        from .mitsuba_backend import render_mitsuba
+        tf_style = cfg.pop("style", "cloud")
+        r_frac = cfg.pop("central_source_radius_frac", None)
+        if r_frac is not None and "central_source_radius" not in cfg:
+            cfg["central_source_radius"] = float(r_frac) * float(fov)
+        if tf_style == "phase":
+            tf = transfer.two_field(
+                opacity_cube=cube, color_cube=color_cube,
+                color_cmap=cfg.pop("color_cmap", "RdYlBu_r"),
+                opacity_high_pct=cfg.pop("high_pct", 99.99),
+                dynamic_range=cfg.pop("dynamic_range", 2.2),
+                color_low_pct=cfg.pop("color_low_pct", 5.0),
+                color_high_pct=cfg.pop("color_high_pct", 95.0),
+                alpha_scale=cfg.pop("alpha_scale", 1.0),
+                gamma=cfg.pop("gamma", 2.7),
+            )
+        else:
+            tf = transfer.cloud(
+                cube=cube, cmap=cfg.pop("cmap", "hot"),
+                high_pct=cfg.pop("high_pct", 99.99),
+                dynamic_range=cfg.pop("dynamic_range", 2.2),
+                alpha_scale=cfg.pop("alpha_scale", 1.0),
+                gamma=cfg.pop("gamma", 2.7),
+            )
+        rgb = render_mitsuba(cube, tf, size=fov, color_cube=color_cube, pixels=eff_pixels,
+                             verbose=verbose, **cfg)
+        image = np.concatenate([rgb, np.ones(rgb.shape[:2] + (1,), dtype=np.float32)], axis=-1)
+        scene["tf"] = tf
+    else:
+        raise ValueError(f"Unsupported preset engine '{engine}'")
+
+    if fname:
+        unit = pf.meta.get("unit_label", "code units")
+        sb = None
+        if scalebar == "auto":
+            sb = output.auto_scalebar(fov, eff_pixels, unit=unit)
+        elif isinstance(scalebar, dict):
+            sb = scalebar
+        label = panel_label if panel_label is not None else output.build_panel_label(
+            field=field, style=preset, color_field=eff_color_field,
+            orientation=orientation, fov=fov, unit=unit, backend=engine)
+        save_kw = dict(mode=stretch_mode, scale=(1.0 if stretch_mode == "linear" else "auto"))
+        if stretch_mode == "arcsinh":
+            save_kw["beta"] = stretch_beta
+            save_kw["auto_percentile"] = 99.6
+        output.save_image(image, fname, scalebar=sb, panel_label=label,
+                          background="black" if background == (0, 0, 0) else background,
+                          **save_kw)
+
+    if return_scene:
+        return image, scene
+    return image
+
+
 def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, style="cloud",
                      center="auto", orientation="edgeon", view_dir=None, up=None,
                      fov=None, pixels=None, res=512, supersample=2, n_steps=256,
@@ -359,7 +512,7 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
                      des_ngb=32, shading=True, ambient=0.35, ao=0.5, fog=0.35,
                      light=(0.3, -0.5, 1.0), background=(0.0, 0.0, 0.0), periodic=None,
                      fname=None, scalebar="auto", panel_label=None,
-                     return_scene=False, verbose=True, **tf_kwargs) -> np.ndarray:
+                     return_scene=False, verbose=True, preset=None, tilt_deg=None, **tf_kwargs) -> np.ndarray:
     """`pixels=None` (default) picks a backend-appropriate default: 2048 for
     raymarch (cheap once gridded/cached), 512 for splat (every ray sample is
     its own reconstruction query -- see splat.py's cost note; do not blindly
@@ -422,6 +575,17 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
     wraparound is expected or needed within a small sub-region away from the
     box edges.
     """
+    if preset is not None:
+        return _render_preset(
+            preset=preset, source=source, snum=snum, field=field, ptype=ptype,
+            color_field=color_field, center=center, orientation=orientation,
+            view_dir=view_dir, up=up, tilt_deg=tilt_deg, fov=fov, pixels=pixels,
+            res=res, supersample=supersample, cmap=cmap, color_cmap=color_cmap,
+            des_ngb=des_ngb, background=background, periodic=periodic,
+            fname=fname, scalebar=scalebar, panel_label=panel_label,
+            return_scene=return_scene, verbose=verbose, overrides=tf_kwargs,
+        )
+
     if backend not in _BACKENDS:
         raise NotImplementedError(f"backend='{backend}' is not implemented yet; available: {list(_BACKENDS)}")
     if style not in transfer.PRESETS and style not in _LINE_STYLES:
@@ -440,6 +604,8 @@ def render_snapshot(source, snum=0, field="Density", ptype=0, color_field=None, 
     pf = load_particles(source, snum=snum, ptype=ptype, fields=fields, center=center,
                          orientation=orientation, view_dir=view_dir, up=up, periodic=periodic,
                          rcut=(3 * fov if fov else None), verbose=verbose)
+    if tilt_deg:
+        pf = _apply_tilt(pf, tilt_deg)
 
     if fov is None:
         fov = _auto_fov(pf)

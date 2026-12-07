@@ -30,23 +30,104 @@ Optional extras: `pip install -e .[mitsuba]`, `pip install -e .[mesh]`.
 ## Quickstart
 
 ```python
-from render3d import render_snapshot
+from render3d import render_snapshot, list_presets
 
-render_snapshot("/path/to/snapshot.hdf5", field="Density", style="cloud",
-                 orientation="edgeon", fname="out.png")
+# See all built-in scale-invariant presets:
+print(list_presets())
+
+# Render any GIZMO snapshot with a one-liner preset:
+render_snapshot("/path/to/snapshot.hdf5", preset="cutaway_obsidian",
+                orientation="edgeon", fov=1000.0, fname="out.png")
 ```
 
-That's the whole API surface for a first look. `render3d/api.py`'s module
-docstring has six more worked-and-verified starting points (nested density
-shells, idealized-test-problem gotchas, a lit mitsuba medium with a real
-light source, a real solid isosurface mesh, and field lines) — read it with
-`python -c "import render3d.api; help(render3d.api)"` or just open the file.
-Every example there is meant to be copy-pasted into your own script and
-hand-tuned from — the specific numeric parameters (percentiles, opacity
-curves, shell counts) are starting points, not final answers.
+Every preset below is **scale-invariant** (density thresholds anchor automatically to the 99.999th percentile of the gridded cube) and every underlying parameter can be overridden via keyword arguments (e.g., `tilt_deg=24.0`, `logtail_dex=2.0`, `cam_elev_deg=22.0`, `res=384`, `pixels=1024`).
 
-For lower-level control (reuse a loaded particle set/grid across several
-renders, or work with raw arrays instead of a snapshot file):
+---
+
+## Worked Examples & Built-In Presets
+
+### 1. Solid Cutaway + Atmospheric Mist (`cutaway_obsidian`, `cutaway_copper`, `cutaway_mist`, `cutaway_amber`, `cutaway_solid`)
+Blender-style ray-marched midplane cutaway with soft shadows, ambient occlusion, blackbody interior incandescence, and mutually-occluded volumetric mist (`render3d/solid.py`).
+
+| `preset="cutaway_obsidian"` | `preset="cutaway_copper"` |
+| :---: | :---: |
+| ![cutaway_obsidian](docs/examples/example_cutaway_obsidian.png) | ![cutaway_copper](docs/examples/example_cutaway_copper.png) |
+
+```python
+# Dark obsidian surface + high AO + ice rim + magma interior + blue mist
+render_snapshot(SNAP, preset="cutaway_obsidian", orientation="edgeon", fov=1000.0, res=384, fname="cutaway_obsidian.png")
+
+# Companion surface/mist palettes: "cutaway_copper", "cutaway_mist", "cutaway_amber", "cutaway_solid" (sculpted solid atmosphere, no mist)
+render_snapshot(SNAP, preset="cutaway_copper", orientation="edgeon", fov=1000.0, res=384, fname="cutaway_copper.png")
+```
+
+### 2. Dex-Spaced Translucent Isosurface Shells (`shells_crystal`, `shells_oblique`, `shells_hybrid`)
+Nested see-through density contours spanning 4.8–5.5 orders of magnitude so interior filaments shine directly through outer translucent shells.
+
+| `preset="shells_crystal"` (edge-on glassy) | `preset="shells_oblique"` (`+24°` 5.5-dex nested) |
+| :---: | :---: |
+| ![shells_crystal](docs/examples/example_shells_crystal.png) | ![shells_oblique](docs/examples/example_shells_oblique.png) |
+
+```python
+# Razor-thin edge-on glassy contours with Fresnel rim lighting
+render_snapshot(SNAP, preset="shells_crystal", orientation="edgeon", fov=1000.0, res=384, fname="shells_crystal.png")
+
+# +24° oblique 5.5-dex transparent gradient-rim shells (auto-applies tilt_deg=24.0)
+render_snapshot(SNAP, preset="shells_oblique", orientation="edgeon", fov=1000.0, res=384, fname="shells_oblique.png")
+
+# Classic edge-on hybrid shells (or swap cmap="shells_navy_cyan_gold" / "plasma")
+render_snapshot(SNAP, preset="shells_hybrid", orientation="edgeon", fov=1000.0, res=384, fname="shells_hybrid.png")
+```
+
+### 3. Oblique Multi-Scale Relief (`oblique_relief`, `oblique_relief_violet`)
+Column + depth-normal shaded oblique relief with a separately masked diffuse outer halo.
+
+| `preset="oblique_relief"` (icy-blue / silver-gold) | `preset="oblique_relief_violet"` (violet-gold + deep-indigo halo) |
+| :---: | :---: |
+| ![oblique_relief](docs/examples/example_oblique_relief.png) | ![oblique_relief_violet](docs/examples/example_oblique_relief_violet.png) |
+
+```python
+# Icy-blue / silver-gold oblique relief with bold diffuse outer haze
+render_snapshot(SNAP, preset="oblique_relief", orientation="edgeon", fov=1000.0, res=384, fname="oblique_relief.png")
+
+# Violet-gold oblique relief + deep-indigo halo (great for ringed tori / cavities)
+render_snapshot(SNAP, preset="oblique_relief_violet", orientation="edgeon", fov=20000.0, res=384, fname="oblique_relief_violet.png")
+```
+
+### 4. Spectral Dust Radiative Transfer (`spectral_rt`)
+Fast multi-band spectral dust RT in muted dusty-rose / slate-blue with a structured logarithmic outer veil (`logtail_dex=3.0`) below the main density floor so faint plumes fade smoothly into black without brightening or shifting the dense disk.
+
+| `preset="spectral_rt"` |
+| :---: |
+| ![spectral_rt](docs/examples/example_spectral_rt.png) |
+
+```python
+render_snapshot(SNAP, preset="spectral_rt", orientation="edgeon", fov=1000.0, res=384,
+                logtail_dex=3.0, fname="spectral_rt.png")
+```
+
+### 5. Mitsuba 3D Painterly Volumetric Clouds (`clouds_warm`, `clouds_blue`)
+Path-traced 3D roiling cumulus clouds (`pip install -e .[mitsuba]`) using tight density windows and high optical depth so foreground clouds cast genuine 3D shadows over an internal central source.
+
+| `preset="clouds_warm"` (warm dark-key 3D clouds) | `preset="clouds_blue"` (Density × Temperature blue cumulus) |
+| :---: | :---: |
+| ![clouds_warm](docs/examples/example_clouds_warm.png) | ![clouds_blue](docs/examples/example_clouds_blue.png) |
+
+```python
+# Warm dark-key 3D clouds with buried central glow
+render_snapshot(SNAP, preset="clouds_warm", orientation="edgeon", fov=1000.0, res=384, spp=96, fname="clouds_warm.png")
+
+# Blue Density x Temperature roiling 3D cumulus clouds
+render_snapshot(SNAP, preset="clouds_blue", orientation="edgeon", fov=1000.0, res=384, spp=96, fname="clouds_blue.png")
+```
+
+---
+
+## Lower-Level API & Custom Tuning
+
+`render3d/api.py`'s module docstring has additional low-level starting points (custom transfer functions, idealized-test-problem gotchas, marching-cubes isosurface meshes, and magnetic field lines) — read it with `python -c "import render3d.api; help(render3d.api)"` or open the file.
+
+For reusing a loaded particle set/grid across several renders, or working with raw arrays instead of a snapshot file:
 
 ```python
 from render3d import load_particles, grid_field

@@ -117,9 +117,11 @@ def save_image(image: np.ndarray, fname: str, mode: str = "arcsinh", scale="auto
         if scalebar:
             _draw_scalebar(ax, w, h, **scalebar)
         if panel_label:
-            # Scale font size with figure width so labels never clip at 512px
-            # (old fixed fontsize=10 on a 2.56" canvas overflowed on the right).
-            fs = max(6.5, min(11.0, (w / dpi) * 2.6))
+            # Scale font size with both figure width and label length so long
+            # titles never clip at the right edge of the canvas.
+            fs_w = max(6.5, min(11.0, (w / dpi) * 2.6))
+            len_scale = min(1.0, 42.0 / max(len(panel_label), 1))
+            fs = max(5.5, fs_w * len_scale)
             ax.text(0.03, 0.96, panel_label, transform=ax.transAxes, color="white",
                     fontsize=fs, fontweight="bold", va="top", ha="left", clip_on=True,
                     path_effects=_TEXT_OUTLINE)
