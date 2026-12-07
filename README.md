@@ -123,6 +123,35 @@ render_snapshot(SNAP, preset="clouds_blue", orientation="edgeon", fov=1000.0, re
 
 ---
 
+## Cross-Regime, Viewing-Angle & Multi-Scale Examples (Zero Tuning)
+
+Because every preset anchors density thresholds automatically to `p99.999`, the exact same one-liner cross-applies across **>15 orders of magnitude in physical scale** (from planetary collisions to cosmological galaxies), multiple viewing angles (`edgeon`, `tilt_deg=35`, `faceon`), and multi-scale FOV zooms without hand-tuning:
+
+| Inner Funnel (`fov=300 AU`, `cutaway_obsidian`) | Outer Torus (`fov=4000 AU`, `cutaway_obsidian`) | Face-On Vortex (`orientation="faceon"`, `shells_crystal`) |
+| :---: | :---: | :---: |
+| ![300 AU cutaway](docs/examples/cross_fov_300AU_obsidian.png) | ![4000 AU cutaway](docs/examples/cross_fov_4000AU_obsidian.png) | ![face-on shells](docs/examples/cross_faceon_shells_crystal.png) |
+
+| High-Eddington Disk (`oblique_relief_violet`) | High-Eddington Disk (`cutaway_obsidian`) | FIRE Cosmological Galaxy (`140 kpc`, `shells_crystal`) |
+| :---: | :---: | :---: |
+| ![snap819 spiral](docs/examples/cross_snap819_violet_spiral.png) | ![snap819 obsidian](docs/examples/cross_snap819_obsidian.png) | ![FIRE galaxy shells](docs/examples/cross_fire_galaxy_shells.png) |
+
+| FIRE Galaxy (`140 kpc`, `cutaway_obsidian`) | Ice Giant Impact (`shells_crystal`) | Ice Giant Impact (`cutaway_copper`) |
+| :---: | :---: | :---: |
+| ![FIRE galaxy obsidian](docs/examples/cross_fire_galaxy_obsidian.png) | ![Giant impact shells](docs/examples/cross_giant_impact_shells.png) | ![Giant impact copper](docs/examples/cross_giant_impact_copper.png) |
+
+```python
+# Multi-scale FOV zoom & viewing-angle sweep (zero parameter changes)
+render_snapshot(DISK_SNAP, preset="cutaway_obsidian", orientation="edgeon", fov=300.0, fname="zoom_300AU.png")
+render_snapshot(DISK_SNAP, preset="cutaway_obsidian", orientation="edgeon", fov=4000.0, fname="zoom_4000AU.png")
+render_snapshot(DISK_SNAP, preset="shells_crystal", orientation="faceon", fov=1000.0, fname="faceon_shells.png")
+
+# Cross-regime one-liners (galaxies & planetary impacts)
+render_snapshot(FIRE_GALAXY, preset="shells_crystal", orientation="faceon", fov=140.0, res=256, fname="fire_shells.png")
+render_snapshot(GIANT_IMPACT, preset="cutaway_copper", orientation="faceon", fov=1.2e10, res=256, fname="gi_copper.png")
+```
+
+---
+
 ## Lower-Level API & Custom Tuning
 
 `render3d/api.py`'s module docstring has additional low-level starting points (custom transfer functions, idealized-test-problem gotchas, marching-cubes isosurface meshes, and magnetic field lines) — read it with `python -c "import render3d.api; help(render3d.api)"` or open the file.
